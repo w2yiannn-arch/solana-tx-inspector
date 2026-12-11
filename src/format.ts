@@ -485,9 +485,15 @@ const MIN_CREDENTIAL_COMPONENT = 4;
 
 /** Label words that must not be scrubbed when they arise as sub-components. */
 const SUBCOMPONENT_STOPWORDS = new Set([
-  "api", "apikey", "api_key", "api-key", "auth", "bearer", "com", "devnet",
-  "example", "host", "htm", "html", "http", "https", "json", "key", "local",
-  "localhost", "mainnet", "mainnet-beta", "net", "org", "password", "rpc",
+  "access", "account", "api", "apikey", "api_key", "api-key", "application",
+  "auth", "bearer", "client", "cluster", "com", "config", "credential",
+  "credentials", "custom", "default", "development", "devnet", "endpoint",
+  "example", "external", "gateway", "host", "htm", "html", "http", "https",
+  "internal", "json", "key", "local", "localhost", "mainnet", "mainnet-beta",
+  "net", "network", "org", "password", "prefix", "primary", "private",
+  "production", "program", "project", "provider", "public", "refresh", "rpc",
+  "secondary", "server", "service", "session", "settings", "staging",
+  "suffix", "system", "wallet",
   "solana", "testnet", "token", "txt", "user", "username", "www", "xml",
 ]);
 
@@ -1999,6 +2005,35 @@ function decodeCharEncodings(input: string): CharDecodedText {
     n: "\n", r: "\r", t: "\t", b: "\b", f: "\f",
     "/": "/", '"': '"', "\\": "\\",
   };
+  // Consecutive byte escapes (percent, \x, octal, quoted-printable)
+  // spell bytes, and a non-ASCII secret's bytes are UTF-8: buffer
+  // them and decode as UTF-8 when the run ends, so a minimal-octal
+  // spelling of `café` reassembles instead of leaving latin1
+  // fragments (`Ã©`) that no needle matches. A run that is not
+  // valid UTF-8 falls back to one latin1 character per byte.
+  const pendingBytes: Array<{ byte: number; from: number; to: number }> = [];
+  const flushBytes = () => {
+    if (pendingBytes.length === 0) return;
+    const bytes = Buffer.from(pendingBytes.map((entry) => entry.byte));
+    let decoded: string | null = null;
+    try {
+      decoded = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    } catch {
+      decoded = null;
+    }
+    if (decoded !== null) {
+      emit(
+        decoded,
+        pendingBytes[0].from,
+        pendingBytes[pendingBytes.length - 1].to,
+      );
+    } else {
+      for (const entry of pendingBytes) {
+        emit(String.fromCharCode(entry.byte), entry.from, entry.to);
+      }
+    }
+    pendingBytes.length = 0;
+  };
   let i = 0;
   while (i < input.length) {
     const char = input[i];
@@ -2010,6 +2045,7 @@ function decodeCharEncodings(input: string): CharDecodedText {
     }
     let piece: string | null = null;
     let consumed = 0;
+    let byteEscape = false;
     let match: RegExpExecArray | null;
     if (char === "%") {
       if ((match = /^%[uU]([0-9A-Fa-f]{4})/.exec(input.slice(i, i + 6)))) {
@@ -2018,6 +2054,7 @@ function decodeCharEncodings(input: string): CharDecodedText {
       } else if ((match = /^%([0-9A-Fa-f]{2})/.exec(input.slice(i, i + 3)))) {
         piece = String.fromCharCode(parseInt(match[1], 16));
         consumed = 3;
+        byteEscape = true;
       }
     } else if (char === "\\") {
       const rest = input.slice(i, i + 10);
@@ -2039,9 +2076,11 @@ function decodeCharEncodings(input: string): CharDecodedText {
       } else if ((match = /^\\[xX]([0-9A-Fa-f]{2})/.exec(rest))) {
         piece = String.fromCharCode(parseInt(match[1], 16));
         consumed = 4;
+        byteEscape = true;
       } else if ((match = /^\\([0-7]{1,3})/.exec(rest))) {
         piece = String.fromCharCode(parseInt(match[1], 8) & 0xff);
         consumed = 1 + match[1].length;
+        byteEscape = true;
       } else if (i + 1 < input.length && input[i + 1] in shortEscapes) {
         piece = shortEscapes[input[i + 1]];
         consumed = 2;
@@ -2080,14 +2119,25 @@ function decodeCharEncodings(input: string): CharDecodedText {
       if ((match = /^=([0-9A-Fa-f]{2})/.exec(input.slice(i, i + 3)))) {
         piece = String.fromCharCode(parseInt(match[1], 16));
         consumed = 3;
+        byteEscape = true;
       }
     }
     if (piece !== null) {
-      emit(piece, i, i + consumed);
+      if (byteEscape) {
+        pendingBytes.push({
+          byte: piece.charCodeAt(0),
+          from: i,
+          to: i + consumed,
+        });
+      } else {
+        flushBytes();
+        emit(piece, i, i + consumed);
+      }
       changed = true;
       i += consumed;
       continue;
     }
+    flushBytes();
     const code = input.codePointAt(i) ?? 0;
     const raw = String.fromCodePoint(code);
     const normalized = code < 128 ? raw : raw.normalize("NFKC");
@@ -2095,6 +2145,7 @@ function decodeCharEncodings(input: string): CharDecodedText {
     emit(normalized, i, i + raw.length);
     i += raw.length;
   }
+  flushBytes();
   return { text, start, end, changed };
 }
 
@@ -2361,7 +2412,9 @@ function decodedEchoSpans(
       content.length <= 4096 ? skeletonCache.get(content) : undefined;
     if (cached !== undefined) return cached;
     const found = skeletonNeedleSpans(content, skeletonNeedles).length > 0;
-    if (content.length <= 4096) skeletonCache.set(content, found);
+    if (content.length <= 4096 && skeletonCache.size < 1024) {
+      skeletonCache.set(content, found);
+    }
     return found;
   };
   const spelledContainsSecret = (content: string): boolean => {
@@ -2487,8 +2540,11 @@ function decodedEchoSpans(
           ...(automaton ? automatonSpans(automaton, sanitized) : []),
           ...skeletonNeedleSpans(sanitized, skeletonNeedles),
         ];
-        for (const [a, b] of sanitizedSpans) {
+        const seenNeedleTexts = new Set<string>();
+        for (const [a, b] of sanitizedSpans.slice(0, 128)) {
           const needleText = sanitized.slice(a, b);
+          if (seenNeedleTexts.has(needleText)) continue;
+          seenNeedleTexts.add(needleText);
           let first = -1;
           let last = -1;
           let j = 0;

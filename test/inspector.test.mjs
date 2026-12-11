@@ -2679,6 +2679,25 @@ test("redaction: grouped/separator inner forms, minimal octal, separator-run DoS
   // search: a base64 token that decodes to unrelated text is kept.
   const ordinary = b64("hello world program data");
   assert.ok(redact(`data ${ordinary} end`).includes(ordinary));
+  // A minimal-octal spelling of a non-ASCII secret's UTF-8 bytes
+  // reassembles in the character decoder, not as latin1 fragments.
+  const unicodeSecret = "café\u{1f511}Secret99";
+  const unicodeRedact = createRpcRedactor(
+    `https://rpc.example.com/?k=${encodeURIComponent(unicodeSecret)}`,
+  );
+  const minimalOctal = [...Buffer.from(unicodeSecret, "utf8")]
+    .map((byte) => `\\${byte.toString(8)}`)
+    .join("");
+  assert.ok(!unicodeRedact(`echo ${minimalOctal}`).includes(minimalOctal));
+  // Label words arising as sub-components (`prefix` in
+  // `prefix_<secret>`) are vocabulary, in plain text and inside a
+  // decoded ordinary token alike.
+  const prefixRedact = createRpcRedactor(
+    `https://rpc.example.com/?k=prefix_${secret}`,
+  );
+  assert.equal(prefixRedact("the prefix is fine"), "the prefix is fine");
+  const prefixToken = b64("the prefix is fine");
+  assert.ok(prefixRedact(`data ${prefixToken} end`).includes(prefixToken));
 });
 
 test("malformed: summarizeTransaction rejects a null response signature", () => {

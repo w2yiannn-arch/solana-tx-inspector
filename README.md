@@ -166,9 +166,9 @@ public mainnet RPC endpoint.
   6 characters, whose separator is itself a letter or digit, or
   with a separator run longer than 8 characters between characters
   (counted in characters/code points, so 8 emoji count as 8, not
-  16 UTF-16 code units; 12 for `0x` byte lists, counting the `0x`
-  prefix — the bound also keeps a separator-filled log line from
-  stalling the pattern matcher),
+  16 UTF-16 code units; 12 separator units for `0x` byte lists,
+  counting the `0x` prefix as one unit — the bound also keeps a
+  separator-filled log line from stalling the pattern matcher),
   re-encoding deeper than the decoding bounds above (more than
   four character-decoding rounds or three nested token-decoding
   layers), a grouped (hyphen/dot) outer spelling of a re-encoded
