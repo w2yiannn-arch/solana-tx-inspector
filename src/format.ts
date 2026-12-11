@@ -579,11 +579,11 @@ function doublePercentEncodedPattern(char: string): string | null {
  * sequences (`/` as `%C0%AF` or `%E0%80%AF`), which lenient decoders
  * still turn back into the character.
  */
-function overlongPercentPatterns(char: string): string[] {
+function overlongByteSequences(char: string): number[][] {
   const code = char.codePointAt(0) ?? 0;
   if (code >= 0xd800 && code <= 0xdfff) return [];
   const properLength = Buffer.from(char, "utf8").length;
-  const patterns: string[] = [];
+  const sequences: number[][] = [];
   for (let length = properLength + 1; length <= 4; length++) {
     if (code >= 2 ** (length === 2 ? 11 : length === 3 ? 16 : 21)) continue;
     const bytes: number[] = [];
@@ -593,9 +593,30 @@ function overlongPercentPatterns(char: string): string[] {
       rest >>= 6;
     }
     bytes[0] = (length === 2 ? 0xc0 : length === 3 ? 0xe0 : 0xf0) | rest;
-    patterns.push(bytes.map(percentEscapePattern).join(""));
+    sequences.push(bytes);
   }
-  return patterns;
+  return sequences;
+}
+
+function overlongPercentPatterns(char: string): string[] {
+  return overlongByteSequences(char).map((bytes) =>
+    bytes.map(percentEscapePattern).join(""),
+  );
+}
+
+/**
+ * Double percent-encoded overlong forms (`/` as `%25C0%25AF`): the
+ * percent signs of the overlong escapes are themselves encoded.
+ */
+function doubleOverlongPercentPatterns(char: string): string[] {
+  return overlongByteSequences(char).map((bytes) =>
+    bytes
+      .map((byte) => {
+        const hex = byte.toString(16).padStart(2, "0");
+        return `%25${hexDigitPattern(hex[0])}${hexDigitPattern(hex[1])}`;
+      })
+      .join(""),
+  );
 }
 
 /** Common named HTML entities for ASCII punctuation. */
@@ -607,6 +628,12 @@ const HTML_NAMED_ENTITIES: Record<string, string> = {
   ">": "&gt;", "?": "&quest;", "@": "&commat;", "[": "&lsqb;", "\\": "&bsol;",
   "]": "&rsqb;", "^": "&Hat;", "_": "&lowbar;", "`": "&grave;", "{": "&lbrace;",
   "|": "&verbar;", "}": "&rbrace;", "~": "&tilde;",
+  "\t": "&Tab;", "\n": "&NewLine;",
+};
+
+/** Uppercase legacy named entities HTML parsers also accept. */
+const HTML_NAMED_ENTITY_ALIASES: Record<string, string> = {
+  "&": "&AMP;", "<": "&LT;", ">": "&GT;", '"': "&QUOT;",
 };
 
 /** JSON short escapes, as the literal two-character texts. */
@@ -657,6 +684,7 @@ function buildDecodedCharPattern(char: string): string {
   // as a literal `%` followed by `25`.
   const doubleEncoded = doublePercentEncodedPattern(char);
   if (doubleEncoded) alternatives.push(doubleEncoded);
+  alternatives.push(...doubleOverlongPercentPatterns(char));
   alternatives.push(...overlongPercentPatterns(char));
   if (percentEncoded) alternatives.push(percentEncoded);
   // Legacy %uXXXX, per UTF-16 code unit.
@@ -681,6 +709,10 @@ function buildDecodedCharPattern(char: string): string {
   alternatives.push(`&#[xX]0*${hexStringPattern(code.toString(16))};?`);
   const named = HTML_NAMED_ENTITIES[char];
   if (named) alternatives.push(`${escapeRegExp(named.slice(0, -1))};?`);
+  const namedAlias = HTML_NAMED_ENTITY_ALIASES[char];
+  if (namedAlias) {
+    alternatives.push(`${escapeRegExp(namedAlias.slice(0, -1))};?`);
+  }
   // JSON \uXXXX per UTF-16 code unit, plus short escapes.
   {
     const units: string[] = [];
@@ -704,6 +736,10 @@ function buildDecodedCharPattern(char: string): string {
         .map((byte) => `\\\\[xX]${hexStringPattern(byte.toString(16).padStart(2, "0"))}`)
         .join(""),
     );
+    // Octal byte escapes, padded (`\061`). The minimal form (`\61`)
+    // is decoded by the decoded-echo pass instead of matched here:
+    // a per-character alternative for it would inflate every
+    // pattern source for a spelling the decoder already resolves.
     alternatives.push(
       bytes.map((byte) => `\\\\${byte.toString(8).padStart(3, "0")}`).join(""),
     );
@@ -715,6 +751,8 @@ function buildDecodedCharPattern(char: string): string {
     alternatives.push(
       `\\\\[uU]\\{0*${hexStringPattern(code.toString(16))}\\}`,
     );
+    // Python-style `\U00000053` is likewise left to the character
+    // decoder in the decoded-echo pass, for the same budget reason.
   }
   // NFD decomposition, each part literal or percent-encoded.
   const decomposed = char.normalize("NFD");
@@ -752,12 +790,47 @@ function buildDecodedCharPattern(char: string): string {
  * base64, space/colon/etc. for grouped hex (`53 45 43`, `53:45:43`),
  * space/hyphen for grouped base32.
  */
+/**
+ * Join pattern fragments with a separator that may appear between
+ * them, bounded and atomic. Unbounded `separator*` groups are a
+ * backtracking hazard: when a fragment can itself match a separator
+ * character (a URL-safe base64 wildcard matching `-`, a `+` matching
+ * a form-decoded space), a long separator run in a log line can be
+ * partitioned among the groups combinatorially and stall the CLI
+ * (a 5,000-dash log line hung the redactor). The lookahead +
+ * backreference emulation of an atomic group makes the separator
+ * match greedily exactly once, and the bound (the same 8-character
+ * gap the skeleton search allows) keeps each match attempt O(1) in
+ * the run length. Fragments must contain no capturing groups, so
+ * the separator captures are numbered by join position.
+ */
+function joinWithAtomicSeparator(
+  fragments: readonly string[],
+  separator: string,
+  maxRun = 8,
+): string {
+  let source = fragments[0] ?? "";
+  for (let i = 1; i < fragments.length; i++) {
+    // The fragment is wrapped so a leading digit cannot merge with
+    // the backreference number (`\1` + `3` would parse as `\13`).
+    source += `(?=((?:${separator}){0,${maxRun}}))\\${i}(?:${fragments[i]})`;
+  }
+  return source;
+}
+
 function componentPatternSource(
   value: string,
   separator?: string,
 ): string {
   const parts = [...value].map(decodedCharPattern);
-  return separator ? parts.join(`(?:${separator}*)`) : parts.join("");
+  // Bounded separator run (the skeleton search's 8-character gap):
+  // an unbounded `separator*` between every character lets a long
+  // separator run in a log line stall the matcher. The separator
+  // classes used here cannot match the start of a character's
+  // encoded alternatives in a way that partitions combinatorially
+  // (base64's class excludes the space a form-decoded `+` becomes;
+  // space-grouped base64 is covered by the skeleton search).
+  return separator ? parts.join(`(?:${separator}{0,8})`) : parts.join("");
 }
 
 /**
@@ -1188,7 +1261,7 @@ function credentialPatterns(url: string): CredentialScrubber {
               // separator-skeleton search (a hyphen is also a
               // URL-safe alphabet character, so it cannot be a
               // regex separator without ambiguity).
-              separator: "[\\s.]",
+              separator: "[\\t\\r\\n.]",
               optionalPadding: true,
             });
           }
@@ -1220,7 +1293,7 @@ function credentialPatterns(url: string): CredentialScrubber {
               if (chunk.length < 8) return;
               const joined = [...chunk]
                 .map(hexDigitPattern)
-                .join("(?:(?:[^A-Za-z0-9]|0[xX])*)");
+                .join("(?:(?:[^A-Za-z0-9]|0[xX]){0,12})");
               const source = (i === 0 ? "(?:0[xX])" : "") + joined;
               const regex = addPattern(source, chunk.length);
               if (regex) decodedHexPatterns.set(source, regex);
@@ -1258,7 +1331,7 @@ function credentialPatterns(url: string): CredentialScrubber {
             base64.replace(/=+$/, ""),
             urlSafe.replace(/=+$/, ""),
           ]) {
-            addCandidate(variant, "[\\s.]", true);
+            addCandidate(variant, "[\\t\\r\\n.]", true);
           }
         }
         // Base64 with surrounding context: `base64("xx" + secret)`,
@@ -1307,13 +1380,18 @@ function credentialPatterns(url: string): CredentialScrubber {
               const fullSuffix = encode(suffixBytes);
               const core = encode(coreBytes);
               if (offset > 0 && fullSuffix.length >= 8) {
-                addCandidate(fullSuffix, "[\\s.]", true);
+                addCandidate(fullSuffix, "[\\t\\r\\n.]", true);
               }
               if (core.length >= 8 && core !== fullSuffix) {
-                addCandidate(core, "[\\s.]", false);
+                addCandidate(core, "[\\t\\r\\n.]", false);
               }
               if (patternSourceTotal > MAX_PATTERN_SOURCE) return;
-              const separatorJoin = "(?:[\\s.\\-]*)";
+              // Atomic bounded separator, as in
+              // joinWithAtomicSeparator: the wildcard fragments can
+              // match `-` themselves, so plain `separator*` groups
+              // partition a dash run combinatorially.
+              const joinFragments = (fragments: string[]) =>
+                joinWithAtomicSeparator(fragments, "[\\s.\\-]");
               // Head/tail characters match literally (either case),
               // not in every per-character echo form, for the same
               // pattern-budget reason as the `0x` patterns above.
@@ -1361,7 +1439,7 @@ function credentialPatterns(url: string): CredentialScrubber {
                     ? `(?:${wildcardClass[alphabetIndex]}){0,4}(?:(?:=|%3[dD]){0,2})`
                     : "";
                 addPattern(
-                  fragments.join(separatorJoin) + tailWildcard,
+                  joinFragments(fragments) + tailWildcard,
                   fragments.length,
                 );
               }
@@ -1370,7 +1448,7 @@ function credentialPatterns(url: string): CredentialScrubber {
                   literalCharPattern,
                 );
                 addPattern(
-                  tailCore.join(separatorJoin) +
+                  joinFragments(tailCore) +
                     `(?:${wildcardClass[alphabetIndex]}){0,4}(?:(?:=|%3[dD]){0,2})`,
                   tailCore.length + 4,
                 );
@@ -1652,6 +1730,11 @@ function foldedNeedleSpans(
 ): Array<[number, number]> {
   if (foldedNeedles.length === 0) return [];
   if (nfkc && !/[^\x00-\x7f]/.test(text)) return [];
+  // Work budget, as for the skeleton search: past it (a huge text
+  // against the many needles of an aggregate URL) the folded search
+  // is skipped for this pass; the regex patterns still scrub the
+  // plain echo.
+  if (foldedNeedles.length * text.length > 512 * 1024 * 1024) return [];
   let folded = "";
   const spanStart: number[] = [];
   const spanEnd: number[] = [];
@@ -1848,7 +1931,11 @@ function skeletonNeedleSpans(
  * chunk patterns with spans mapped back to the original text,
  * and token-decodes base64/hex/base32/base58 tokens (contiguous
  * spellings, plus separator-grouped and `0x` hex) recursively up
- * to a bounded number of layers. A token is replaced whole only
+ * to a bounded number of layers. Decoded content is also searched
+ * by skeleton (and after sanitizing), so a grouped,
+ * separator-spelled, or escape-interleaved inner form is caught
+ * even though it contains no contiguous needle. A token is
+ * replaced whole only
  * when a decoding actually contains credential material, so
  * ordinary base64 program data and program IDs in logs survive.
  * Work is budgeted (text size, token count, decoded bytes,
@@ -1870,6 +1957,9 @@ const HTML_ENTITY_BY_NAME = new Map(
     char,
   ]),
 );
+for (const [char, entity] of Object.entries(HTML_NAMED_ENTITY_ALIASES)) {
+  HTML_ENTITY_BY_NAME.set(entity.slice(1, -1), char);
+}
 const HTML_ENTITY_NAMES = [...HTML_ENTITY_BY_NAME.keys()].sort(
   (a, b) => b.length - a.length,
 );
@@ -1931,7 +2021,13 @@ function decodeCharEncodings(input: string): CharDecodedText {
       }
     } else if (char === "\\") {
       const rest = input.slice(i, i + 10);
-      if ((match = /^\\[uU]\{([0-9A-Fa-f]{1,6})\}/.exec(rest))) {
+      if ((match = /^\\U([0-9A-Fa-f]{8})/.exec(rest))) {
+        const code = parseInt(match[1], 16);
+        if (code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff)) {
+          piece = String.fromCodePoint(code);
+          consumed = 10;
+        }
+      } else if ((match = /^\\[uU]\{([0-9A-Fa-f]{1,6})\}/.exec(rest))) {
         const code = parseInt(match[1], 16);
         if (code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff)) {
           piece = String.fromCodePoint(code);
@@ -1943,9 +2039,9 @@ function decodeCharEncodings(input: string): CharDecodedText {
       } else if ((match = /^\\[xX]([0-9A-Fa-f]{2})/.exec(rest))) {
         piece = String.fromCharCode(parseInt(match[1], 16));
         consumed = 4;
-      } else if ((match = /^\\([0-7]{3})/.exec(rest))) {
+      } else if ((match = /^\\([0-7]{1,3})/.exec(rest))) {
         piece = String.fromCharCode(parseInt(match[1], 8) & 0xff);
-        consumed = 4;
+        consumed = 1 + match[1].length;
       } else if (i + 1 < input.length && input[i + 1] in shortEscapes) {
         piece = shortEscapes[input[i + 1]];
         consumed = 2;
@@ -2113,7 +2209,11 @@ function decodeBase32Token(core: string, alphabet: string): Buffer | null {
  * only appears when the bytes are read as UTF-16 text.
  */
 function byteDecodings(bytes: Buffer): string[] {
-  const decodings = [bytes.toString("latin1")];
+  // UTF-8 as well as latin1: an inner form spelled with Unicode
+  // separators (zero-width, NBSP, fullwidth) only reassembles when
+  // its bytes are read as UTF-8 text; latin1 leaves the separator
+  // bytes as stray letters that pollute the skeleton search.
+  const decodings = [bytes.toString("latin1"), bytes.toString("utf8")];
   if (bytes.length >= 8 && bytes.length % 2 === 0) {
     decodings.push(bytes.toString("utf16le"));
     const swapped = Buffer.alloc(bytes.length);
@@ -2204,6 +2304,7 @@ function decodedEchoSpans(
   text: string,
   automaton: NeedleAutomaton | null,
   decodedHexPatterns: readonly RegExp[],
+  skeletonNeedles: readonly string[],
 ): Array<[number, number]> {
   if ((!automaton && decodedHexPatterns.length === 0) || text.length === 0) {
     return [];
@@ -2242,9 +2343,40 @@ function decodedEchoSpans(
     }
     return false;
   };
+  // A grouped or separator-spelled inner form (`base64("UzNj-...")`,
+  // `base64("S-E-C-R-E-T")`) contains no contiguous needle, but its
+  // skeleton is the secret's (or the inner encoding's) skeleton.
+  // The same holds after sanitizing an escape-interleaved inner
+  // form (`base64("ESC[31mS ESC[31mE ...")`), whose CSI parameter
+  // bytes pollute the skeleton until the sequences are stripped.
+  const skeletonCache = new Map<string, boolean>();
+  const skeletonContains = (content: string): boolean => {
+    if (skeletonNeedles.length === 0 || content.length < MIN_SKELETON_NEEDLE) {
+      return false;
+    }
+    // Contiguous alphanumeric content is the automaton's job; the
+    // skeleton search is for spellings with separators in them.
+    if (!/[^A-Za-z0-9]/.test(content)) return false;
+    const cached =
+      content.length <= 4096 ? skeletonCache.get(content) : undefined;
+    if (cached !== undefined) return cached;
+    const found = skeletonNeedleSpans(content, skeletonNeedles).length > 0;
+    if (content.length <= 4096) skeletonCache.set(content, found);
+    return found;
+  };
+  const spelledContainsSecret = (content: string): boolean => {
+    if (skeletonContains(content)) return true;
+    const sanitized = sanitizeTerminalText(content);
+    return (
+      sanitized !== content &&
+      ((automaton !== null && automatonContains(automaton, sanitized)) ||
+        skeletonContains(sanitized))
+    );
+  };
   const contentContainsSecret = (content: string, tokenLayer: number): boolean => {
     if (automaton && automatonContains(automaton, content)) return true;
     if (hexPatternContains(content)) return true;
+    if (spelledContainsSecret(content)) return true;
     // Deeper decoding only makes sense for printable inner layers;
     // binary program data that happens to decode from a token is
     // not an encoding of an encoding.
@@ -2256,6 +2388,7 @@ function decodedEchoSpans(
       current = decoded.text;
       if (automaton && automatonContains(automaton, current)) return true;
       if (hexPatternContains(current)) return true;
+      if (spelledContainsSecret(current)) return true;
       if (
         tokenLayer < MAX_TOKEN_DECODE_LAYERS &&
         tokenScanContains(current, tokenLayer)
@@ -2330,6 +2463,55 @@ function decodedEchoSpans(
     if (hexPatterns) {
       for (const [a, b] of hexPatternSpans(content)) {
         spans.push(mapSpan(map, a, b));
+      }
+    }
+    if (map) {
+      // Character-encoded grouped/separator-spelled forms: the
+      // decoded level's skeleton contains the needle skeleton even
+      // though no contiguous needle appears. (The original level
+      // needs no skeleton search here; the main pipeline already
+      // skeleton-searches it.)
+      for (const [a, b] of skeletonNeedleSpans(content, skeletonNeedles)) {
+        spans.push(mapSpan(map, a, b));
+      }
+      // Character-encoded escape-interleaved forms reassemble only
+      // after sanitizing the decoded level. Sanitizing has no index
+      // map, so locate the sanitized match's characters as a
+      // subsequence of the decoded content (the secret's characters
+      // in order, escapes between them) and scrub that span; if the
+      // subsequence cannot be found (folding differences), scrub
+      // the whole encoded span rather than leave it readable.
+      const sanitized = sanitizeTerminalText(content);
+      if (sanitized !== content) {
+        const sanitizedSpans = [
+          ...(automaton ? automatonSpans(automaton, sanitized) : []),
+          ...skeletonNeedleSpans(sanitized, skeletonNeedles),
+        ];
+        for (const [a, b] of sanitizedSpans) {
+          const needleText = sanitized.slice(a, b);
+          let first = -1;
+          let last = -1;
+          let j = 0;
+          for (let i = 0; i < content.length && j < needleText.length; i++) {
+            const char = content[i];
+            const wanted = needleText[j];
+            if (
+              char === wanted ||
+              (char.length === 1 &&
+                wanted.length === 1 &&
+                char.toLowerCase() === wanted.toLowerCase())
+            ) {
+              if (first === -1) first = i;
+              last = i;
+              j++;
+            }
+          }
+          if (j === needleText.length && first !== -1) {
+            spans.push(mapSpan(map, first, last + 1));
+          } else {
+            spans.push(mapSpan(map, 0, content.length));
+          }
+        }
       }
     }
     scanTokens(content, (start, end, decodings) => {
@@ -2455,7 +2637,12 @@ export function createRpcRedactor(url: string): (text: string) => string {
       // percent-encoded `0x` byte list) and re-encoded forms
       // (`base64(base64(secret))` and friends); see
       // decodedEchoSpans.
-      ...decodedEchoSpans(result, needleAutomaton, decodedHexPatterns),
+      ...decodedEchoSpans(
+        result,
+        needleAutomaton,
+        decodedHexPatterns,
+        skeletonNeedles,
+      ),
     ];
     for (const pattern of patterns) {
       pattern.regex.lastIndex = 0;
@@ -2488,6 +2675,21 @@ export function createRpcRedactor(url: string): (text: string) => string {
         pattern.regex.lastIndex = start + 1;
       }
       if (mergedStart !== -1) spans.push([mergedStart, mergedEnd]);
+    }
+    // A skeleton span ends at the last letter/digit, so grouped or
+    // space-separated base64 scrubbed by skeleton would strand its
+    // `==` padding. Extend spans over trailing padding (plain or
+    // percent-encoded) that is not followed by more token text.
+    for (const span of spans) {
+      let end = span[1];
+      for (let count = 0; count < 6; count++) {
+        if (result[end] === "=") end++;
+        else if (/^%3[dD]/.test(result.slice(end, end + 3))) end += 3;
+        else break;
+      }
+      if (end > span[1] && !/[A-Za-z0-9]/.test(result[end] ?? "")) {
+        span[1] = end;
+      }
     }
     return replaceSpans(result, spans, REDACTED_PLACEHOLDER);
   };

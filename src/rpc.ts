@@ -591,8 +591,7 @@ export function summarizeTransaction(
   }
   const responseSignature = tx.transaction.signatures?.[0];
   if (
-    responseSignature !== undefined &&
-    responseSignature !== null &&
+    tx.transaction.signatures !== undefined &&
     responseSignature !== signature
   ) {
     // Neither signature is echoed: error messages never repeat the

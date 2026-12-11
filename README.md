@@ -87,9 +87,13 @@ public mainnet RPC endpoint.
   `?k=SECRET,OTHER`, `SECRET.json`, `prefix_SECRET`, ...). Each
   component is matched in raw, decoded, and re-encoded forms —
   percent-encoding with hex case free to mix per escape, double
-  percent-encoding, overlong UTF-8, `%uXXXX`, HTML entities (with or
-  without the trailing semicolon), JSON `\uXXXX` escapes, `\xXX`
-  and octal byte escapes, `\u{XXXX}` code-point escapes,
+  percent-encoding, overlong UTF-8 (including double percent-encoded
+  overlong forms), `%uXXXX`, HTML entities (with or
+  without the trailing semicolon, including the uppercase legacy
+  forms `&AMP;`/`&LT;`/`&GT;`/`&QUOT;` and `&Tab;`/`&NewLine;`),
+  JSON `\uXXXX` escapes, `\xXX`
+  and octal byte escapes (padded or minimal, `\061` or `\61`),
+  `\u{XXXX}` code-point escapes and Python-style `\UXXXXXXXX`,
   quoted-printable `=XX`, fullwidth forms, Unicode-normalization
   variants (including compatibility forms whose NFKC normalization
   is the secret itself — mathematical bold, circled, Kelvin sign,
@@ -118,13 +122,22 @@ public mainnet RPC endpoint.
   byte list (prefixes and separators included) percent-encoded,
   spelled with JSON `\uXXXX`, `\xXX`, or octal escapes, HTML
   entities, quoted-printable `=XX`, or fullwidth characters, or
-  mixed between those spellings. So is a re-encoded encoded form:
+  mixed between those spellings — as is a character-encoded
+  grouped or separator-spelled form (a percent-encoded
+  hyphen-grouped base64, a `\uXXXX`-spelled `S-E-C-R-E-T`).
+  So is a re-encoded encoded form:
   `base64(base64(key))`, `hex(hex(key))`, `base64(hex(key))`,
   `hex(base64(key))`, and the base32/base58 combinations, with
-  surrounding context in the outer layer — candidate tokens in the
+  surrounding context in the outer layer and with the inner form
+  itself grouped, line-wrapped, separator-spelled, or
+  escape/invisible-interleaved — candidate tokens in the
   text are decoded and scrubbed whole when a decoding contains
-  credential material (ordinary base64 program data that does not
-  decode to a credential is left alone). Character decoding is
+  credential material, contiguously or by its letter/digit
+  skeleton (ordinary base64 program data that does not
+  decode to a credential is left alone). A character-encoded
+  escape-interleaved spelling, which only reassembles after the
+  decoded text is sanitized, is scrubbed as the span its
+  characters occupy in the encoded text. Character decoding is
   followed for up to four rounds and token re-encoding for up to
   three nested decoding layers. Credential-like
   host labels are recognized with hyphens/underscores in them
@@ -148,11 +161,14 @@ public mainnet RPC endpoint.
   name; `xn--` punycode labels and purely numeric labels are always
   kept as names/IP parts, however long, so a credential encoded as
   a punycode subdomain or a long numeric label is not redacted),
-  separator-interleaved echoes whose alphanumeric skeleton is under
+  separator-interleaved or grouped echoes whose alphanumeric
+  skeleton is under
   6 characters, whose separator is itself a letter or digit, or
   with a separator run longer than 8 characters between characters
   (counted in characters/code points, so 8 emoji count as 8, not
-  16 UTF-16 code units),
+  16 UTF-16 code units; 12 for `0x` byte lists, counting the `0x`
+  prefix — the bound also keeps a separator-filled log line from
+  stalling the pattern matcher),
   re-encoding deeper than the decoding bounds above (more than
   four character-decoding rounds or three nested token-decoding
   layers), a grouped (hyphen/dot) outer spelling of a re-encoded
@@ -167,9 +183,10 @@ public mainnet RPC endpoint.
   it whole). Past a total pattern
   budget (pathological aggregate URLs), later components fall back
   to literal-only matching: the plain echo still scrubs, exotic
-  re-encodings of those components may not; the skeleton search
-  likewise skips a pass whose needle count × text length exceeds
-  its work budget (a huge component in a huge text), and the
+  re-encodings of those components may not; the skeleton and
+  NFKC-normalized searches
+  likewise skip a pass whose needle count × text length exceeds
+  their work budgets (a huge component in a huge text), and the
   decoded-echo pass likewise stops past its text/token budgets
   (the plain echo still scrubs via the patterns).
 - **Malformed RPC payloads are reported as such**, not printed or
@@ -382,7 +399,10 @@ encodings, NFKC compatibility variants, escape/format- and
 separator-interleaved secrets, BOM and context/offset base64,
 grouped encodings and `0x` byte lists with any separator,
 character-encoded `0x` byte lists, double re-encoding
-(base64/hex/base32/base58 combinations), periodic and very long
+(base64/hex/base32/base58 combinations, including grouped,
+separator-spelled, and escape-interleaved inner forms and
+character-encoded grouped forms), minimal octal and `\U` escapes,
+separator-run stall resistance, periodic and very long
 components, aggregate query strings), scrubbing
 of successful output (logs and `meta.err`, ANSI/OSC-8 and
 invisible/format-character stripping), `meta: null`

@@ -2586,3 +2586,110 @@ test("CLI not-found and signature-mismatch errors never echo the signature", asy
       !error.message.includes("2".repeat(64)),
   );
 });
+
+test("redaction: grouped/separator inner forms, minimal octal, separator-run DoS bound", () => {
+  const secret = "S3cr3tK3yXYZ9";
+  const redact = createRpcRedactor(`https://rpc.example.com/v2/${secret}`);
+  const b64 = (text) => Buffer.from(text, "utf8").toString("base64");
+  const hex = (text) => Buffer.from(text, "utf8").toString("hex");
+  const group = (text, size, separator) =>
+    text.match(new RegExp(`.{1,${size}}`, "g")).join(separator);
+  const base32 = (text) => {
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let bits = 0;
+    let value = 0;
+    let output = "";
+    for (const byte of Buffer.from(text, "utf8")) {
+      value = (value << 8) | byte;
+      bits += 8;
+      while (bits >= 5) {
+        output += alphabet[(value >>> (bits - 5)) & 31];
+        bits -= 5;
+      }
+    }
+    if (bits > 0) output += alphabet[(value << (5 - bits)) & 31];
+    while (output.length % 8 !== 0) output += "=";
+    return output;
+  };
+  const echoes = [
+    // Re-encoded forms whose inner layer is grouped, wrapped,
+    // separator-spelled, or escape/invisible-interleaved: no
+    // contiguous needle exists in the decoding, only its skeleton.
+    b64(group(b64(secret).replace(/=+$/, ""), 4, "-")),
+    b64(group(b64(secret).replace(/=+$/, ""), 4, ".")),
+    b64(group(b64(secret), 8, "\n")),
+    b64(group(base32(secret).replace(/=+$/, ""), 4, "-")),
+    hex(group(b64(secret).replace(/=+$/, ""), 4, "-")),
+    b64([...secret].join("-")),
+    b64([...secret].join(" ")),
+    b64([...secret].join("\u001b[31m")),
+    b64([...secret].join("\u200b")),
+    // Character-encoded grouped / separator-spelled forms.
+    [...group(b64(secret).replace(/=+$/, ""), 4, "-")]
+      .map((char) => `%${char.charCodeAt(0).toString(16)}`)
+      .join(""),
+    [...[...secret].join("-")]
+      .map((char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`)
+      .join(""),
+    [...[...secret].join("\u001b[31m")]
+      .map(
+        (char) =>
+          `%${char.charCodeAt(0).toString(16).padStart(2, "0")}`,
+      )
+      .join(""),
+    // Minimal (unpadded) octal byte escapes and Python \U escapes.
+    [...secret].map((char) => `\\${char.charCodeAt(0).toString(8)}`).join(""),
+    [...secret]
+      .map((char) => `\\U${char.charCodeAt(0).toString(16).padStart(8, "0")}`)
+      .join(""),
+    // Double percent-encoded overlong UTF-8.
+    [...secret]
+      .map((char) => {
+        const code = char.charCodeAt(0);
+        const first = (0xc0 | (code >> 6)).toString(16);
+        const second = (0x80 | (code & 0x3f)).toString(16);
+        return `%25${first}%25${second}`;
+      })
+      .join(""),
+    // &Tab;-separated 0x byte list.
+    [...Buffer.from(secret, "utf8")]
+      .map((byte) => `0x${byte.toString(16)}`)
+      .join("&Tab;"),
+  ];
+  for (const echo of echoes) {
+    const scrubbed = redact(`prefix ${echo} suffix`);
+    assert.ok(!scrubbed.includes(echo), `leaked echo: ${echo}`);
+  }
+  // Uppercase legacy named entities for punctuation in the secret.
+  const punctRedact = createRpcRedactor(
+    `https://rpc.example.com/?k=${encodeURIComponent('A&B<C>D"E9x')}`,
+  );
+  assert.ok(
+    !punctRedact("x A&AMP;B&LT;C&GT;D&QUOT;E9x y").includes("&AMP;"),
+  );
+  // A long separator run must not stall the redactor: separator
+  // groups in the grouped-encoding patterns are bounded and atomic,
+  // so a dash-filled log line cannot be partitioned combinatorially
+  // among them (this hung for minutes before the bound).
+  const started = Date.now();
+  const dashRun = redact(`5${"-".repeat(50_000)}`);
+  assert.equal(dashRun.length, 50_001);
+  assert.ok(Date.now() - started < 5_000, "separator run stalled redactor");
+  // Ordinary program data still survives the skeleton-in-decoding
+  // search: a base64 token that decodes to unrelated text is kept.
+  const ordinary = b64("hello world program data");
+  assert.ok(redact(`data ${ordinary} end`).includes(ordinary));
+});
+
+test("malformed: summarizeTransaction rejects a null response signature", () => {
+  const signature =
+    "5jNxGpBWKumaA4da83dHUs6eYnNgtDwxcQyVH7BV1cFkGW16dadmxka6v9uRis2FZPm6hhVhXsxub3t8nEBUGkJK";
+  const nullSignature = fakeTx(null);
+  nullSignature.transaction.signatures = [null];
+  assert.throws(
+    () => summarizeTransaction(signature, nullSignature),
+    (error) =>
+      error instanceof MalformedRpcResponseError &&
+      /does not match the requested signature/.test(error.message),
+  );
+});
