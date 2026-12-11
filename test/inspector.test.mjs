@@ -122,7 +122,7 @@ test("summarizeTransaction uses exact uiAmountString and skips zero token change
   const tokenBalance = (accountIndex, amount, uiAmountString) => ({
     accountIndex,
     mint: "Mint111111111111111111111111111111111111111",
-    owner: "Owner11111111111111111111111111111111111111",
+    owner: "11111111111111111111111111111111",
     uiTokenAmount: { amount, decimals: 9, uiAmount: 1e-9, uiAmountString },
   });
   const summary = summarizeTransaction(
@@ -248,8 +248,13 @@ test("summarizeTransaction reports a mint change as two token entries", () => {
   const tb = (mint, amount, decimals) => ({
     accountIndex: 0,
     mint,
-    owner: "Owner11111111111111111111111111111111111111",
-    uiTokenAmount: { amount, decimals, uiAmountString: amount },
+    owner: "11111111111111111111111111111111",
+    // amount "100": 0.0001 at 6 decimals, 0.0000001 at 9.
+    uiTokenAmount: {
+      amount,
+      decimals,
+      uiAmountString: decimals === 6 ? "0.0001" : "0.0000001",
+    },
   });
   const meta = (pre, post) => ({
     err: null,
@@ -264,14 +269,14 @@ test("summarizeTransaction reports a mint change as two token entries", () => {
   // Same raw amount, different mint/decimals: must not vanish or merge.
   const sameRaw = summarizeTransaction(
     "sig",
-    fakeTx(meta(tb("MintA", "100", 6), tb("MintB", "100", 9))),
+    fakeTx(meta(tb("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", "100", 6), tb("Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB", "100", 9))),
   );
   assert.equal(sameRaw.tokenBalanceChanges.length, 2);
   assert.deepEqual(
     sameRaw.tokenBalanceChanges.map((c) => [c.mint, c.preAmount, c.postAmount, c.decimals]),
     [
-      ["MintA", "100", null, 6],
-      ["MintB", null, "100", 9],
+      ["EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", "100", null, 6],
+      ["Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB", null, "100", 9],
     ],
   );
   assert.equal(sameRaw.tokenBalanceChanges[0].postUiAmount, null);
@@ -282,7 +287,7 @@ test("malformed RPC data is guarded, not fabricated or mislabeled", () => {
   const tb = (amount) => ({
     accountIndex: 0,
     mint: "Mint111111111111111111111111111111111111111",
-    owner: "Owner11111111111111111111111111111111111111",
+    owner: "11111111111111111111111111111111",
     uiTokenAmount: { amount, decimals: 6, uiAmountString: amount },
   });
   const baseMeta = {
@@ -490,4 +495,320 @@ test("CLI scrubs a bare key echoed by an RPC error; malformed payload labeled as
   } finally {
     await malformedStub.close();
   }
+});
+
+test("redaction scrubs percent-encoded, base64, and matrix-param credential forms", () => {
+  // Raw percent-encoded query value echoed back (searchParams would
+  // only register the decoded "abc+def123456").
+  assert.equal(
+    redactRpcUrlInText(
+      "invalid api key abc%2Bdef123456",
+      "https://rpc.example.com/?api-key=abc%2Bdef123456",
+    ),
+    "invalid api key <redacted>",
+  );
+  // Space encoded as %20 in the URL, echoed in form encoding (+), and
+  // vice versa.
+  assert.ok(
+    !redactRpcUrlInText(
+      "invalid api key abc+def123456",
+      "https://rpc.example.com/?api-key=abc%20def123456",
+    ).includes("abc+def123456"),
+  );
+  assert.ok(
+    !redactRpcUrlInText(
+      "invalid api key abc def123456",
+      "https://rpc.example.com/?api-key=abc+def123456",
+    ).includes("abc def123456"),
+  );
+  // Percent-hex case flipped in a path segment echo.
+  assert.ok(
+    !redactRpcUrlInText(
+      "invalid api key abc%2Fdef123456",
+      "https://rpc.example.com/v2/abc%2fdef123456",
+    ).includes("abc%2Fdef123456"),
+  );
+  // Base64 Basic-auth form, with and without padding.
+  const basic = Buffer.from("user:SECRET123").toString("base64");
+  for (const echoed of [basic, basic.replace(/=+$/, "")]) {
+    assert.ok(
+      !redactRpcUrlInText(
+        `auth rejected: Basic ${echoed}`,
+        "https://user:SECRET123@rpc.example.com/",
+      ).includes(echoed),
+    );
+  }
+  // Matrix parameter in a path segment: bare secret echoed.
+  assert.equal(
+    redactRpcUrlInText(
+      "invalid api key SECRET123",
+      "https://rpc.example.com/v2;key=SECRET123/rpc",
+    ),
+    "invalid api key <redacted>",
+  );
+});
+
+test("CLI scrubs a percent-encoded key echoed by an RPC error (stub)", async () => {
+  const stub = await startRpcStub(() => ({
+    error: { code: -32602, message: "invalid api key abc%2Bdef123456" },
+  }));
+  try {
+    const result = await runCliAsync(
+      "account",
+      "11111111111111111111111111111111",
+      "--rpc",
+      `http://127.0.0.1:${stub.port}/?api-key=abc%2Bdef123456`,
+    );
+    assert.equal(result.status, 1);
+    assert.ok(!result.stderr.includes("abc%2Bdef123456"));
+    assert.ok(!result.stderr.includes("abc+def123456"));
+  } finally {
+    await stub.close();
+  }
+});
+
+test("429 fails once with clean --json stderr, no web3.js retry chatter", async () => {
+  let count = 0;
+  const server = createServer((req, res) => {
+    count++;
+    req.resume();
+    req.on("end", () => {
+      res.writeHead(429, { "content-type": "text/plain" });
+      res.end("Too Many Requests");
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const result = await runCliAsync(
+      "account",
+      "11111111111111111111111111111111",
+      "--json",
+      "--rpc",
+      `http://127.0.0.1:${server.address().port}/`,
+    );
+    assert.equal(result.status, 1);
+    assert.equal(count, 1); // disableRetryOnRateLimit: a single attempt
+    assert.ok(!result.stderr.includes("Retrying"));
+    assert.match(JSON.parse(result.stderr).error, /429/);
+  } finally {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("wrapped StructError and non-JSON bodies are labeled malformed (stub)", async () => {
+  // getAccountInfo wraps validation failures: "failed to get info...:
+  // StructError: At path: value.lamports ...".
+  const badAccount = await startRpcStub(() => ({
+    result: {
+      context: { slot: 1 },
+      value: {
+        lamports: "abc",
+        owner: "11111111111111111111111111111111",
+        executable: false,
+        rentEpoch: 1,
+        data: ["", "base64"],
+      },
+    },
+  }));
+  try {
+    const result = await runCliAsync(
+      "account",
+      "11111111111111111111111111111111",
+      "--rpc",
+      `http://127.0.0.1:${badAccount.port}/`,
+    );
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /malformed RPC response from/);
+    assert.ok(!/RPC request .* failed/.test(result.stderr));
+  } finally {
+    await badAccount.close();
+  }
+
+  // A 200 response with a non-JSON body: JSON-parse SyntaxError, bare
+  // for tx and wrapped for account. Both are malformed, not failures.
+  for (const [command, target] of [
+    ["tx", "1".repeat(64)],
+    ["account", "11111111111111111111111111111111"],
+  ]) {
+    const server = createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(200, { "content-type": "text/html" });
+        res.end("<html>not json</html>");
+      });
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const result = await runCliAsync(
+        command,
+        target,
+        "--rpc",
+        `http://127.0.0.1:${server.address().port}/`,
+      );
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, /malformed RPC response from/);
+      assert.ok(!/RPC request .* failed/.test(result.stderr));
+    } finally {
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  }
+});
+
+test("malformed numeric/UI fields are rejected; missing uiAmountString computed exactly", async () => {
+  const mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+  const owner = "11111111111111111111111111111111";
+  const tb = (overrides = {}) => ({
+    accountIndex: 0,
+    mint,
+    owner,
+    uiTokenAmount: { amount: "1500000", decimals: 6, uiAmountString: "1.5" },
+    ...overrides,
+  });
+  const meta = (overrides = {}) => ({
+    err: null,
+    fee: 5_000,
+    preBalances: [10_000, 0],
+    postBalances: [5_000, 0],
+    preTokenBalances: [tb()],
+    postTokenBalances: [
+      tb({
+        uiTokenAmount: { amount: "2500000", decimals: 6, uiAmountString: "2.5" },
+      }),
+    ],
+    innerInstructions: [],
+    logMessages: [],
+    ...overrides,
+  });
+  const malformed = (fn, pattern) =>
+    assert.throws(
+      fn,
+      (error) =>
+        error instanceof MalformedRpcResponseError && pattern.test(error.message),
+    );
+
+  // Float / negative fee and balances.
+  malformed(() => summarizeTransaction("sig", fakeTx(meta({ fee: 1.5 }))), /fee 1\.5/);
+  malformed(() => summarizeTransaction("sig", fakeTx(meta({ fee: -5 }))), /fee -5/);
+  malformed(
+    () => summarizeTransaction("sig", fakeTx(meta({ preBalances: [-1, 0] }))),
+    /preBalances\[0\] -1/,
+  );
+  malformed(
+    () => summarizeTransaction("sig", fakeTx(meta({ postBalances: [5_000.5, 0] }))),
+    /postBalances\[0\] 5000\.5/,
+  );
+  // Float decimals, fractional accountIndex, out-of-range accountIndex.
+  malformed(
+    () =>
+      summarizeTransaction(
+        "sig",
+        fakeTx(
+          meta({
+            preTokenBalances: [
+              tb({
+                uiTokenAmount: { amount: "1", decimals: -1.5, uiAmountString: "1" },
+              }),
+            ],
+          }),
+        ),
+      ),
+    /decimals -1\.5/,
+  );
+  malformed(
+    () =>
+      summarizeTransaction(
+        "sig",
+        fakeTx(meta({ preTokenBalances: [tb({ accountIndex: 0.5 })] })),
+      ),
+    /accountIndex 0\.5/,
+  );
+  malformed(
+    () =>
+      summarizeTransaction(
+        "sig",
+        fakeTx(meta({ preTokenBalances: [tb({ accountIndex: 7 })] })),
+      ),
+    /accountIndex 7/,
+  );
+  // Non-base58 mint / owner.
+  malformed(
+    () =>
+      summarizeTransaction(
+        "sig",
+        fakeTx(meta({ preTokenBalances: [tb({ mint: "not-a-mint!" })] })),
+      ),
+    /mint "not-a-mint!" is not a base58 public key/,
+  );
+  malformed(
+    () =>
+      summarizeTransaction(
+        "sig",
+        fakeTx(meta({ postTokenBalances: [tb({ owner: "0OIl" })] })),
+      ),
+    /owner "0OIl" is not a base58 public key/,
+  );
+  // Garbage uiAmountString is never printed.
+  malformed(
+    () =>
+      summarizeTransaction(
+        "sig",
+        fakeTx(
+          meta({
+            postTokenBalances: [
+              tb({
+                uiTokenAmount: {
+                  amount: "2500000",
+                  decimals: 6,
+                  uiAmountString: "GARBAGE",
+                },
+              }),
+            ],
+          }),
+        ),
+      ),
+    /uiAmountString "GARBAGE" is not a decimal string/,
+  );
+  // Absent uiAmountString: exact value computed from amount + decimals.
+  const computed = summarizeTransaction(
+    "sig",
+    fakeTx(
+      meta({
+        preTokenBalances: [tb({ uiTokenAmount: { amount: "1500000", decimals: 6 } })],
+        postTokenBalances: [tb({ uiTokenAmount: { amount: "1", decimals: 6 } })],
+      }),
+    ),
+  );
+  assert.equal(computed.tokenBalanceChanges[0].preUiAmount, "1.5");
+  assert.equal(computed.tokenBalanceChanges[0].postUiAmount, "0.000001");
+
+  // Account lamports / rentEpoch float or negative (fake connection).
+  const fakeConnection = (info) => ({ getAccountInfo: async () => info });
+  const accountInfo = {
+    lamports: 1_000,
+    owner: { toBase58: () => owner },
+    executable: false,
+    data: Buffer.alloc(0),
+    rentEpoch: 42,
+  };
+  await assert.rejects(
+    fetchAccountSummary(
+      fakeConnection({ ...accountInfo, lamports: 1.5 }),
+      owner,
+    ),
+    (error) =>
+      error instanceof MalformedRpcResponseError && /lamports 1\.5/.test(error.message),
+  );
+  await assert.rejects(
+    fetchAccountSummary(
+      fakeConnection({ ...accountInfo, rentEpoch: -1 }),
+      owner,
+    ),
+    (error) =>
+      error instanceof MalformedRpcResponseError && /rentEpoch -1/.test(error.message),
+  );
+  const ok = await fetchAccountSummary(fakeConnection(accountInfo), owner);
+  assert.equal(ok.lamports, 1_000);
+  assert.equal(ok.rentEpoch, 42);
 });

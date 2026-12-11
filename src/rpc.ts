@@ -5,7 +5,7 @@ import {
   type ParsedTransactionWithMeta,
   type TokenBalance,
 } from "@solana/web3.js";
-import { formatBlockTime, lamportsToSol } from "./format";
+import { decodeBase58, formatBlockTime, lamportsToSol } from "./format";
 import { knownProgramName } from "./programs";
 
 export const DEFAULT_RPC_URL = "https://api.mainnet-beta.solana.com";
@@ -34,9 +34,9 @@ export interface TokenBalanceChange {
   preAmount: string | null;
   postAmount: string | null;
   /**
-   * Exact UI amounts as decimal strings (the RPC `uiAmountString`), never
-   * the float `uiAmount`: 1 raw unit at 9 decimals is "0.000000001", not
-   * 1e-9, and large balances keep every digit.
+   * Exact UI amounts as decimal strings, computed from the raw amount
+   * and decimals — never the float `uiAmount`: 1 raw unit at 9 decimals
+   * is "0.000000001", not 1e-9, and large balances keep every digit.
    */
   preUiAmount: string | null;
   postUiAmount: string | null;
@@ -151,11 +151,58 @@ export function createConnection(rpcUrl: string): Connection {
   }
   return new Connection(endpoint, {
     commitment: "confirmed",
+    // No hidden retries: web3.js otherwise retries a 429 up to 5 times,
+    // printing "Server responded with 429... Retrying" to stderr (which
+    // corrupts the --json {"error": ...} contract) and stretching one
+    // call to minutes, past the documented 30s timeout. A rate-limited
+    // endpoint fails once, promptly, and the caller decides.
+    disableRetryOnRateLimit: true,
     // web3.js types `fetch` after node-fetch; the runtime global fetch
     // accepts the same (url, init) JSON-RPC POSTs web3.js issues.
     fetch: fetchWithTimeout as unknown as FetchFn,
     ...(httpHeaders ? { httpHeaders } : {}),
   });
+}
+
+/**
+ * Validate a numeric RPC field that must be a non-negative integer
+ * (lamports, fee, balances, rentEpoch, decimals, accountIndex, ...).
+ * web3.js's response validation only checks `number`, so a float or
+ * negative value would otherwise be printed as-is with exit 0. The
+ * default ceiling is 2^64: u64 fields arrive as JSON numbers, and
+ * u64::MAX itself parses to exactly 2^64.
+ */
+function assertNonNegativeInteger(
+  value: unknown,
+  label: string,
+  max: number = 2 ** 64,
+): number {
+  if (
+    typeof value !== "number" ||
+    !Number.isInteger(value) ||
+    value < 0 ||
+    value > max
+  ) {
+    throw new MalformedRpcResponseError(
+      `${label} ${JSON.stringify(value) ?? String(value)} is not an integer in the range 0..${max}`,
+    );
+  }
+  return value;
+}
+
+/** Validate a mint/owner field: base58 decoding to exactly 32 bytes. */
+function assertPublicKeyString(value: unknown, label: string): string {
+  const decoded = typeof value === "string" ? decodeBase58(value) : null;
+  if (!decoded || decoded.length !== 32) {
+    const shown =
+      typeof value === "string" && value.length > 64
+        ? `${value.slice(0, 64)}…`
+        : String(value);
+    throw new MalformedRpcResponseError(
+      `${label} "${shown}" is not a base58 public key (32 bytes)`,
+    );
+  }
+  return value as string;
 }
 
 function collectPrograms(tx: ParsedTransactionWithMeta): ProgramCall[] {
@@ -183,6 +230,12 @@ function solChanges(tx: ParsedTransactionWithMeta): SolBalanceChange[] {
   const keys = tx.transaction.message.accountKeys;
   const pre = tx.meta?.preBalances ?? [];
   const post = tx.meta?.postBalances ?? [];
+  pre.forEach((value, i) =>
+    assertNonNegativeInteger(value, `preBalances[${i}]`),
+  );
+  post.forEach((value, i) =>
+    assertNonNegativeInteger(value, `postBalances[${i}]`),
+  );
   const changes: SolBalanceChange[] = [];
   for (let i = 0; i < keys.length; i++) {
     // A balances array shorter than accountKeys is malformed RPC data;
@@ -216,6 +269,61 @@ function parseRawAmount(amount: string): bigint {
   return BigInt(amount);
 }
 
+/**
+ * Exact UI amount from a raw amount and decimals, as a decimal string:
+ * ("1", 9) -> "0.000000001", ("100", 6) -> "0.0001", ("0", 9) -> "0".
+ * Computed locally so a missing `uiAmountString` still displays the
+ * exact value instead of a placeholder.
+ */
+function computeUiAmount(amount: string, decimals: number): string {
+  const digits = amount.replace(/^0+(?=\d)/, "");
+  if (decimals === 0) return digits;
+  const padded = digits.padStart(decimals + 1, "0");
+  const whole = padded.slice(0, -decimals);
+  const fraction = padded.slice(-decimals).replace(/0+$/, "");
+  return fraction ? `${whole}.${fraction}` : whole;
+}
+
+/**
+ * Validate one token-balance entry: accountIndex within the account
+ * keys, mint/owner base58 public keys, decimals a u8, amount an integer
+ * string, and `uiAmountString` (when present) a plain decimal string —
+ * never echoed to the terminal unchecked.
+ */
+function validateTokenBalance(
+  balance: TokenBalance,
+  accountKeyCount: number,
+  side: "pre" | "post",
+): void {
+  assertNonNegativeInteger(
+    balance.accountIndex,
+    `${side}TokenBalances accountIndex`,
+    Math.max(accountKeyCount - 1, 0),
+  );
+  assertPublicKeyString(balance.mint, `${side}TokenBalances mint`);
+  if (balance.owner !== undefined && balance.owner !== null) {
+    assertPublicKeyString(balance.owner, `${side}TokenBalances owner`);
+  }
+  assertNonNegativeInteger(
+    balance.uiTokenAmount.decimals,
+    `${side}TokenBalances decimals`,
+    255,
+  );
+  parseRawAmount(balance.uiTokenAmount.amount);
+  const uiAmountString = balance.uiTokenAmount.uiAmountString;
+  if (
+    uiAmountString !== undefined &&
+    uiAmountString !== null &&
+    (typeof uiAmountString !== "string" ||
+      !/^\d+(\.\d+)?$/.test(uiAmountString))
+  ) {
+    const shown = String(uiAmountString).slice(0, 64);
+    throw new MalformedRpcResponseError(
+      `${side}TokenBalances uiAmountString "${shown}" is not a decimal string`,
+    );
+  }
+}
+
 function tokenChanges(tx: ParsedTransactionWithMeta): TokenBalanceChange[] {
   const keys = tx.transaction.message.accountKeys;
   const byIndex = new Map<number, { pre?: TokenBalance; post?: TokenBalance }>();
@@ -232,7 +340,9 @@ function tokenChanges(tx: ParsedTransactionWithMeta): TokenBalanceChange[] {
   )) {
     const ref = post ?? pre;
     if (!ref) continue;
-    const account = keys[index]?.pubkey.toBase58() ?? `account #${index}`;
+    if (pre) validateTokenBalance(pre, keys.length, "pre");
+    if (post) validateTokenBalance(post, keys.length, "post");
+    const account = keys[index].pubkey.toBase58();
     const entry = (
       side: TokenBalance,
       amounts: { preAmount: string | null; postAmount: string | null },
@@ -242,14 +352,18 @@ function tokenChanges(tx: ParsedTransactionWithMeta): TokenBalanceChange[] {
       owner: side.owner ?? null,
       preAmount: amounts.preAmount,
       postAmount: amounts.postAmount,
+      // UI amounts are computed exactly from amount + decimals, so a
+      // missing uiAmountString still shows the value and a present but
+      // inconsistent one cannot misstate it (its format is validated
+      // in validateTokenBalance).
       preUiAmount:
-        amounts.preAmount === null
+        amounts.preAmount === null || !pre
           ? null
-          : (pre?.uiTokenAmount.uiAmountString ?? null),
+          : computeUiAmount(amounts.preAmount, pre.uiTokenAmount.decimals),
       postUiAmount:
-        amounts.postAmount === null
+        amounts.postAmount === null || !post
           ? null
-          : (post?.uiTokenAmount.uiAmountString ?? null),
+          : computeUiAmount(amounts.postAmount, post.uiTokenAmount.decimals),
       decimals: side.uiTokenAmount.decimals,
     });
 
@@ -287,7 +401,19 @@ export function summarizeTransaction(
   tx: ParsedTransactionWithMeta,
 ): TxSummary {
   const meta = tx.meta;
-  const fee = meta?.fee ?? null;
+  assertNonNegativeInteger(tx.slot, "slot");
+  const fee =
+    meta?.fee === undefined || meta?.fee === null
+      ? null
+      : assertNonNegativeInteger(meta.fee, "fee");
+  const computeUnitsConsumed =
+    meta?.computeUnitsConsumed === undefined ||
+    meta?.computeUnitsConsumed === null
+      ? null
+      : assertNonNegativeInteger(
+          meta.computeUnitsConsumed,
+          "computeUnitsConsumed",
+        );
   return {
     signature,
     status: !meta ? "unknown" : meta.err ? "failed" : "success",
@@ -297,7 +423,7 @@ export function summarizeTransaction(
     blockTimeUtc: formatBlockTime(tx.blockTime),
     feeLamports: fee,
     feeSol: fee === null ? null : lamportsToSol(fee),
-    computeUnitsConsumed: meta?.computeUnitsConsumed ?? null,
+    computeUnitsConsumed,
     programs: collectPrograms(tx),
     solBalanceChanges: solChanges(tx),
     tokenBalanceChanges: tokenChanges(tx),
@@ -306,16 +432,27 @@ export function summarizeTransaction(
 }
 
 /**
- * Run an RPC call, re-labeling web3.js response-validation failures
- * (superstruct `StructError`) as malformed responses: the RPC answered,
- * its payload just did not match the expected shape.
+ * Run an RPC call, re-labeling response-validation failures as malformed
+ * responses: the RPC answered, its payload just did not match the
+ * expected shape (or was not JSON at all). web3.js surfaces these three
+ * ways: a bare superstruct `StructError` (getParsedTransaction), the
+ * same error wrapped in a plain Error with "StructError:" in the
+ * message (getAccountInfo), and a JSON-parse `SyntaxError`, bare or
+ * likewise wrapped, for a 200 response with a non-JSON body.
  */
 async function rpcCall<T>(call: () => Promise<T>): Promise<T> {
   try {
     return await call();
   } catch (error) {
-    if (error instanceof Error && error.name === "StructError") {
-      throw new MalformedRpcResponseError(error.message);
+    if (error instanceof Error) {
+      const malformed =
+        error.name === "StructError" ||
+        /\bStructError:/.test(error.message) ||
+        (error.name === "SyntaxError" && /JSON/.test(error.message)) ||
+        /\bSyntaxError:.*is not valid JSON/.test(error.message);
+      if (malformed) {
+        throw new MalformedRpcResponseError(error.message);
+      }
     }
     throw error;
   }
@@ -384,6 +521,17 @@ export async function fetchAccountSummary(
       dataLength: 0,
       rentEpoch: null,
     };
+  }
+  // web3.js only checks these are numbers; a float/negative lamports or
+  // rentEpoch is malformed data, not a balance to print.
+  assertNonNegativeInteger(info.lamports, "lamports");
+  if (info.rentEpoch !== undefined && info.rentEpoch !== null) {
+    assertNonNegativeInteger(info.rentEpoch, "rentEpoch");
+  }
+  if (typeof info.executable !== "boolean") {
+    throw new MalformedRpcResponseError(
+      `executable ${JSON.stringify(info.executable) ?? String(info.executable)} is not a boolean`,
+    );
   }
   const owner = info.owner.toBase58();
   return {

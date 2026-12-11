@@ -155,29 +155,89 @@ export function redactRpcUrl(url: string): string {
 
 /**
  * Credential-bearing components of an RPC URL: userinfo username and
- * password, the last non-empty path segment (where provider keys ride,
- * e.g. `/v2/<key>`), any other key-length path segment, query values, and
- * the fragment. Components shorter than 4 characters are skipped so
- * scrubbing them cannot mangle ordinary words in an error message; real
- * provider keys are far longer. Both the raw (percent-encoded) and the
- * decoded form are returned, since an error may echo either.
+ * password (plus their base64 Basic-auth form), the last non-empty path
+ * segment (where provider keys ride, e.g. `/v2/<key>`), any other
+ * key-length path segment, matrix-parameter values (`;key=<secret>`),
+ * query values, and the fragment. Components shorter than 4 characters
+ * are skipped so scrubbing them cannot mangle ordinary words in an
+ * error message; real provider keys are far longer.
+ *
+ * Each component is registered in every form an error might echo it:
+ * the raw percent-encoded text as it appears in the URL, the decoded
+ * text, and re-encodings of the decoded text (space as `+`, `%20`, or
+ * literal; `+`/`/`/`=`/`&` literal or percent-encoded; percent-hex in
+ * either case). `URLSearchParams` alone is not enough here: it decodes
+ * `abc%2Bdef` to `abc+def`, so the raw form an RPC echoes back would
+ * never be registered.
  */
 const MIN_CREDENTIAL_COMPONENT = 4;
 
 function credentialComponents(url: string): string[] {
   const components = new Set<string>();
+  const register = (candidate: string) => {
+    if (candidate.length >= MIN_CREDENTIAL_COMPONENT) {
+      components.add(candidate);
+    }
+  };
   const add = (value: string | null | undefined) => {
     if (!value) return;
-    let decoded = value;
+    register(value);
+    // Canonical decoded form: `+` is a space in form encoding, and
+    // percent-escapes decode. Either step may fail on malformed input;
+    // the raw form above is still registered.
+    let decoded: string;
     try {
-      decoded = decodeURIComponent(value);
+      decoded = decodeURIComponent(value.replace(/\+/g, " "));
     } catch {
-      // Keep the raw form only.
+      return;
     }
-    for (const candidate of [value, decoded]) {
-      if (candidate.length >= MIN_CREDENTIAL_COMPONENT) {
-        components.add(candidate);
-      }
+    // Re-encodings of the decoded form. The characters that differ
+    // between URL contexts are varied independently: a server echoing
+    // the credential may encode some of them and not others.
+    const choices: Record<string, string[]> = {
+      " ": [" ", "+", "%20"],
+      "+": ["+", "%2B"],
+      "/": ["/", "%2F"],
+      "=": ["=", "%3D"],
+      "&": ["&", "%26"],
+      "%": ["%", "%25"],
+      ":": [":", "%3A"],
+      "@": ["@", "%40"],
+      "?": ["?", "%3F"],
+      "#": ["#", "%23"],
+    };
+    // Expand character by character, so e.g. a space re-encoded as `+`
+    // is not then mistaken for an original `+` and encoded again.
+    let variants = [""];
+    for (const char of decoded) {
+      const replacements =
+        variants.length > 8192 ? [char] : (choices[char] ?? [char]);
+      variants = variants.flatMap((variant) =>
+        replacements.map((replacement) => variant + replacement),
+      );
+    }
+    try {
+      variants.push(encodeURIComponent(decoded));
+    } catch {
+      // Lone surrogate in the decoded text; the variants above stand.
+    }
+    for (const variant of variants) {
+      register(variant);
+      // Percent-hex case is insignificant; an echo may flip it.
+      register(
+        variant.replace(/%[0-9A-Fa-f]{2}/g, (escape) => escape.toLowerCase()),
+      );
+      register(
+        variant.replace(/%[0-9A-Fa-f]{2}/g, (escape) => escape.toUpperCase()),
+      );
+    }
+  };
+  const addKeyValues = (text: string) => {
+    // `k=v&k2=v2` (query/fragment): register each raw value as written,
+    // not the searchParams-decoded form.
+    for (const pair of text.split(/[&;]/)) {
+      const eq = pair.indexOf("=");
+      if (eq !== -1) add(pair.slice(eq + 1));
     }
   };
 
@@ -185,19 +245,54 @@ function credentialComponents(url: string): string[] {
     const parsed = new URL(url);
     add(parsed.username);
     add(parsed.password);
+    if (parsed.username || parsed.password) {
+      const decode = (value: string) => {
+        try {
+          return decodeURIComponent(value);
+        } catch {
+          return value;
+        }
+      };
+      const credentials = `${decode(parsed.username)}:${decode(parsed.password)}`;
+      add(credentials);
+      // The Authorization: Basic form: an RPC echoing the header (or a
+      // proxy error quoting it) leaks the credential base64-encoded,
+      // with or without padding, standard or URL-safe alphabet.
+      const base64 = Buffer.from(credentials, "utf8").toString("base64");
+      register(base64);
+      register(base64.replace(/=+$/, ""));
+      register(base64.replace(/\+/g, "-").replace(/\//g, "_"));
+      register(
+        base64.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""),
+      );
+    }
     const segments = parsed.pathname.split("/").filter((s) => s.length > 0);
     segments.forEach((segment, i) => {
+      // Matrix parameters (`/v2;key=<secret>/...`): the value after `=`
+      // is a credential wherever the segment sits.
+      const [head, ...matrix] = segment.split(";");
+      for (const param of matrix) {
+        const eq = param.indexOf("=");
+        if (eq !== -1) add(param.slice(eq + 1));
+        else add(param);
+      }
       // Last segment always; earlier segments only when key-length, so
       // generic prefixes like "v2" or "solana" are not scrubbed.
-      if (i === segments.length - 1 || segment.length >= 16) add(segment);
+      if (i === segments.length - 1 || segment.length >= 16) {
+        add(segment);
+        if (head !== segment) add(head);
+      }
     });
-    for (const [, value] of parsed.searchParams) add(value);
-    if (parsed.hash.length > 1) add(parsed.hash.slice(1));
+    if (parsed.search.length > 1) addKeyValues(parsed.search.slice(1));
+    if (parsed.hash.length > 1) {
+      add(parsed.hash.slice(1));
+      addKeyValues(parsed.hash.slice(1));
+    }
   } catch {
     // Unparseable value: scrub every delimiter-separated segment except a
     // leading host-like segment or scheme word. A bare token is its own
     // component, so it is scrubbed wherever it appears.
-    const segments = url.split(/[/?#&=:@]+/).filter((s) => s.length > 0);
+    const segments = url.split(/[/?#&=:@;]+/).filter((s) => s.length > 0);
     segments.forEach((segment, i) => {
       const isScheme = /^[a-z][a-z0-9+.-]*$/i.test(segment) && url.includes("://");
       const isHost =
