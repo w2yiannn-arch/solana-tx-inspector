@@ -671,18 +671,42 @@ const U64_MAX = "18446744073709551615";
  * string — would present an inexact value as exact; it is malformed
  * data instead, like every other out-of-range numeric field. A
  * bigint input is exact by construction and is reported exactly.
+ *
+ * The exported function validates its input the same way the RPC
+ * path does (assertNonNegativeInteger with the 2^64 ceiling): a
+ * negative or fractional number, a negative bigint, or a bigint
+ * above u64::MAX is malformed data and throws, rather than being
+ * passed through as if it were a real epoch. null/undefined and a
+ * non-finite number mean "unavailable" and return null.
  */
 export function formatRentEpoch(
   rentEpoch: number | bigint | null | undefined,
 ): number | string | null {
   if (rentEpoch === null || rentEpoch === undefined) return null;
   if (typeof rentEpoch === "bigint") {
+    if (rentEpoch < 0n || rentEpoch > 2n ** 64n - 1n) {
+      throw new MalformedRpcResponseError(
+        `rentEpoch ${truncateForDisplay(rentEpoch.toString())} is not ` +
+          "an integer in the range 0..18446744073709551615",
+      );
+    }
     if (rentEpoch === 2n ** 64n - 1n) return U64_MAX;
     return rentEpoch > BigInt(Number.MAX_SAFE_INTEGER)
       ? rentEpoch.toString()
       : Number(rentEpoch);
   }
+  if (typeof rentEpoch !== "number") {
+    throw new MalformedRpcResponseError(
+      `rentEpoch ${truncateForDisplay(JSON.stringify(rentEpoch) ?? String(rentEpoch))} is not a number`,
+    );
+  }
   if (!Number.isFinite(rentEpoch)) return null;
+  if (!Number.isInteger(rentEpoch) || rentEpoch < 0) {
+    throw new MalformedRpcResponseError(
+      `rentEpoch ${truncateForDisplay(String(rentEpoch))} is not a ` +
+        "non-negative integer",
+    );
+  }
   if (rentEpoch === 2 ** 64) return U64_MAX;
   if (rentEpoch > Number.MAX_SAFE_INTEGER) {
     throw new MalformedRpcResponseError(
@@ -691,7 +715,8 @@ export function formatRentEpoch(
         "sentinel; the exact value cannot be recovered from a JSON number",
     );
   }
-  return rentEpoch;
+  // Normalize -0, which the integer/sign checks above admit.
+  return rentEpoch === 0 ? 0 : rentEpoch;
 }
 
 export async function fetchAccountSummary(

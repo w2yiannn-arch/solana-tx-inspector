@@ -349,6 +349,24 @@ test("malformed RPC data is guarded, not fabricated or mislabeled", () => {
   assert.equal(formatRentEpoch(42), 42);
   assert.equal(formatRentEpoch(null), null);
   assert.equal(formatRentEpoch(Number.NaN), null);
+  // The exported formatter validates like the RPC path: negative or
+  // fractional numbers and out-of-u64 bigints throw instead of
+  // passing through as if they were real epochs.
+  for (const bad of [-1, 1.5, -5n, 2n ** 64n, 2n ** 100n]) {
+    assert.throws(
+      () => formatRentEpoch(bad),
+      (error) => error instanceof MalformedRpcResponseError,
+      String(bad),
+    );
+  }
+  assert.equal(formatRentEpoch(0), 0);
+  assert.equal(formatRentEpoch(-0), 0);
+  assert.equal(formatRentEpoch(42n), 42);
+  assert.equal(formatRentEpoch(2n ** 64n - 1n), "18446744073709551615");
+  assert.equal(
+    formatRentEpoch(9007199254740993n),
+    "9007199254740993",
+  );
 });
 
 /** Start a one-shot JSON-RPC stub; `respond(body)` returns {result} or {error}. */
@@ -1820,6 +1838,205 @@ test("redaction: very long components and aggregate queries do not crash or leak
     redact(`echo ${"QwErTy123456".repeat(17)}42 done`),
     "echo <redacted> done",
   );
+});
+
+test("redaction: periodic long component tail does not leak", () => {
+  // Chunk patterns of a periodic secret first match at a
+  // phase-shifted offset; a non-overlapping search jumps over the
+  // true occurrence and strands the tail. The search must overlap.
+  const key = "Ab1".repeat(34).slice(0, 100);
+  const url = `https://rpc.example.com/v2/${key}`;
+  assert.equal(redactRpcUrlInText(`key ${key} end`, url), "key <redacted> end");
+  const percentEncoded = [...key]
+    .map((c) => `%${c.charCodeAt(0).toString(16)}`)
+    .join("");
+  assert.equal(
+    redactRpcUrlInText(`key ${percentEncoded} end`, url),
+    "key <redacted> end",
+  );
+  for (const periodic of [
+    "A".repeat(100),
+    "Ab".repeat(51).slice(0, 101),
+    "Ab1".repeat(334).slice(0, 1000),
+  ]) {
+    assert.equal(
+      redactRpcUrlInText(
+        `key ${periodic} end`,
+        `https://rpc.example.com/v2/${periodic}`,
+      ),
+      "key <redacted> end",
+    );
+  }
+});
+
+test("redaction: lone ESC, bare CSI, and nF interleaved secrets scrub", () => {
+  const url = "https://rpc.example.com/v2/SECRETKEY123";
+  const interleave = (sep) => [..."SECRETKEY123"].join(sep);
+  // A lone ESC or bare ESC[ before a secret character is
+  // byte-identical to a single-character escape whose final byte
+  // is that character; eating it would strand readable fragments.
+  // nF sequences (ESC(B, ESC#8, ESC%G, ESC SP F) are removed whole.
+  for (const sep of [
+    "\u001b",
+    "\u001b[",
+    "\u001b(B",
+    "\u001b#8",
+    "\u001b%G",
+    "\u001b F",
+  ]) {
+    assert.equal(
+      redactRpcUrlInText(`key ${interleave(sep)}`, url),
+      "key <redacted>",
+      JSON.stringify(sep),
+    );
+  }
+  // Sanitizer fidelity: parameterized CSI and nF sequences vanish
+  // whole; a bare CSI / single-character escape keeps its final
+  // byte as plain text (terminal-safe once the ESC is gone).
+  assert.equal(sanitizeTerminalText("\u001b[31mred\u001b[0m"), "red");
+  assert.equal(sanitizeTerminalText("\u001b(Babc"), "abc");
+  assert.equal(sanitizeTerminalText("\u001b[mred"), "mred");
+  assert.equal(sanitizeTerminalText("a\u001bEb"), "aEb");
+  assert.ok(!sanitizeTerminalText("a\u001b(Bb\u001b[31mc").includes("\u001b"));
+});
+
+test("redaction: separator-interleaved secrets scrub by skeleton", () => {
+  const url = "https://rpc.example.com/?api-key=SECRETKEY123";
+  const interleave = (sep) => [..."SECRETKEY123"].join(sep);
+  // Any non-alphanumeric separator between characters: tab, the
+  // Unicode spaces, combining marks, private-use and noncharacter
+  // code points, punctuation, symbols.
+  for (const sep of [
+    "\t",
+    " ",
+    "\u00a0",
+    "\u2009",
+    "\u3000",
+    "\u0301",
+    "\ue123",
+    "\ufdd0",
+    "-",
+    ".",
+    "_",
+    "/",
+    "|",
+    " - ",
+    "\u{1F600}",
+  ]) {
+    assert.equal(
+      redactRpcUrlInText(`key ${interleave(sep)}`, url),
+      "key <redacted>",
+      JSON.stringify(sep),
+    );
+  }
+  // Ordinary phrases whose skeleton is a label word are not mangled:
+  // the query name api-key must not match the words "api key".
+  assert.equal(
+    redactRpcUrlInText("invalid api key SECRETKEY123", url),
+    "invalid api key <redacted>",
+  );
+  assert.equal(
+    redactRpcUrlInText("Bearer token rejected", url),
+    "Bearer token rejected",
+  );
+});
+
+test("redaction: BOM base64, context base64, grouped encodings, 0x lists", () => {
+  const secret = "SECRET123456";
+  const url = `https://rpc.example.com/?api-key=${secret}`;
+  const utf16be = Buffer.from(secret, "utf16le");
+  for (let i = 0; i + 1 < utf16be.length; i += 2) {
+    [utf16be[i], utf16be[i + 1]] = [utf16be[i + 1], utf16be[i]];
+  }
+  const bomForms = [
+    Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(secret)]),
+    Buffer.concat([
+      Buffer.from([0xff, 0xfe]),
+      Buffer.from(secret, "utf16le"),
+    ]),
+    Buffer.concat([Buffer.from([0xfe, 0xff]), utf16be]),
+  ];
+  for (const bytes of bomForms) {
+    assert.equal(
+      redactRpcUrlInText(`echo ${bytes.toString("base64")}`, url),
+      "echo <redacted>",
+    );
+    assert.equal(
+      redactRpcUrlInText(`echo ${bytes.toString("base64url")}`, url),
+      "echo <redacted>",
+    );
+  }
+  // Base64 with surrounding context at every prefix alignment: the
+  // secret-bearing groups scrub whole; groups encoding only the
+  // context itself may remain (like the word Bearer in plain text).
+  for (const echoed of [
+    Buffer.from(`x${secret}`).toString("base64"),
+    Buffer.from(`xx${secret}`).toString("base64"),
+    Buffer.from(`xx${secret}`).toString("base64url"),
+  ]) {
+    assert.equal(
+      redactRpcUrlInText(`echo ${echoed} end`, url),
+      "echo <redacted> end",
+      echoed,
+    );
+  }
+  // Trailing context after a multiple-of-3 secret encodes in its
+  // own group; that context-only group may remain.
+  for (const echoed of [
+    Buffer.from(`${secret}x`).toString("base64"),
+    Buffer.from(`${secret}xx`).toString("base64"),
+  ]) {
+    const out = redactRpcUrlInText(`echo ${echoed} end`, url);
+    assert.ok(out.startsWith("echo <redacted>"), out);
+    assert.ok(!out.includes("U0VDUkVUMTIzNDU2"), out);
+  }
+  const bearer = redactRpcUrlInText(
+    `echo ${Buffer.from(`Bearer ${secret}`).toString("base64")} end`,
+    url,
+  );
+  assert.ok(bearer.startsWith("echo QmVhcmVy<redacted>"), bearer);
+  const json = redactRpcUrlInText(
+    `echo ${Buffer.from(JSON.stringify({ apiKey: secret })).toString("base64")} end`,
+    url,
+  );
+  assert.ok(!json.includes("U0VDUkVUMTIzNDU2"), json);
+  assert.ok(json.includes("<redacted>"), json);
+  // A secret whose length is not a multiple of 3, with context on
+  // both sides (the final group mixes secret and context bytes).
+  const oddSecret = "SECRET12345";
+  const oddUrl = `https://rpc.example.com/?api-key=${oddSecret}`;
+  for (const echoed of [
+    Buffer.from(`x${oddSecret}yz`).toString("base64"),
+    Buffer.from(`xx${oddSecret}yz`).toString("base64"),
+    Buffer.from(JSON.stringify({ k: oddSecret })).toString("base64"),
+  ]) {
+    const out = redactRpcUrlInText(`echo ${echoed} end`, oddUrl);
+    assert.ok(out.includes("<redacted>"), out);
+    assert.ok(!out.includes(echoed.slice(4, 12)), out);
+  }
+  // Grouped encodings and byte lists.
+  const base64 = Buffer.from(secret).toString("base64");
+  const hex = Buffer.from(secret).toString("hex");
+  for (const echoed of [
+    base64.match(/.{1,4}/g).join("-"),
+    base64.match(/.{1,4}/g).join("."),
+    base64.match(/.{1,4}/g).join("_"),
+    hex.match(/../g).join("/"),
+    hex.match(/../g).join("|"),
+    hex.match(/../g).join(";"),
+    [...Buffer.from(secret)]
+      .map((b) => `0x${b.toString(16).padStart(2, "0")}`)
+      .join(" "),
+    `[${[...Buffer.from(secret)]
+      .map((b) => `0x${b.toString(16).padStart(2, "0")}`)
+      .join(", ")}]`,
+  ]) {
+    const out = redactRpcUrlInText(`echo ${echoed}`, url);
+    assert.ok(
+      out === "echo <redacted>" || out === "echo [<redacted>]",
+      `${echoed} -> ${out}`,
+    );
+  }
 });
 
 test("redaction: NFKC compatibility variants scrub", () => {

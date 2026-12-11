@@ -63,7 +63,17 @@ public mainnet RPC endpoint.
   pipeline is redact → sanitize → redact: stripping escapes or
   invisible characters interleaved between a key's characters
   reassembles the key, so redaction runs again on the sanitized text
-  and scrubs the reassembled secret.
+  and scrubs the reassembled secret. Parameterized CSI sequences
+  (`ESC[31m`) and nF sequences (`ESC(B`, `ESC#8`, `ESC%G`,
+  `ESC SP F`) interleaved between characters are removed whole; a
+  lone ESC or bare `ESC[` keeps the following character (it is
+  byte-identical to an escape interleaved before a secret
+  character, and eating it would strand readable fragments). A key
+  spelled out with a non-alphanumeric separator between its
+  characters — tab, NBSP or another Unicode space, a combining
+  mark, a private-use or noncharacter code point, punctuation —
+  is scrubbed by searching the text's letter/digit skeleton for
+  the key's skeleton.
   The sweeper registers, generically: userinfo (`user:pass`, `:pass`,
   `user:`, and each part), every path segment at the same threshold,
   matrix-parameter and query/fragment names and values (including a
@@ -83,33 +93,53 @@ public mainnet RPC endpoint.
   text), case-flipped letters, and `+`/space form-encoding swaps —
   and its encoded forms are registered through the same pipeline:
   base64 (standard and URL-safe, padded and unpadded, of the UTF-8
-  and UTF-16LE/BE bytes, including percent-encoded, form-decoded,
-  and MIME line-wrapped spellings), hex (UTF-8 and UTF-16, with
-  optional space/colon/comma/dot/underscore/hyphen separators, as in
-  `53 45 43`), base32 and base32hex, and base58. Credential-like
+  and UTF-16LE/BE bytes, with and without a byte-order mark,
+  including percent-encoded, form-decoded, MIME line-wrapped, and
+  hyphen/dot-grouped spellings, and with surrounding context at any
+  prefix alignment — `base64("xx" + key)`, `base64("Bearer " +
+  key)`, a JSON wrapper; groups encoding only the context itself
+  may remain, like the word Bearer in plain text), hex (UTF-8 and
+  UTF-16, with optional separators between hex digits — space,
+  colon, comma, dot, underscore, hyphen, slash, pipe, semicolon,
+  brackets — as in `53 45 43` or `53/45/43`, and `0x53 0x45` byte
+  lists), base32 and base32hex, and base58. Credential-like
   host labels are recognized with hyphens/underscores in them
   (`abcd1234-efgh5678.example.com`), not only as bare alphanumeric
   labels. Very long components (several thousand characters) and
-  aggregate query strings are scrubbed in chunks, so pattern
-  construction cannot crash or dump a regex that encodes the key.
+  aggregate query strings are scrubbed in chunks — with an
+  overlapping search, so a periodic key's phase-shifted chunk
+  matches cannot strand its tail — and pattern construction cannot
+  crash or dump a regex that encodes the key.
   Redaction covers components of at least 4 characters; it is a
   safety net for terminal output and logs, not a substitute for
   keeping keys secret. Known limits: components under 4 characters,
   label words arising as sub-components (`json` in `SECRET.json` is
   vocabulary, not a credential), sub-components under 6 characters
-  after `-`/`_` and purely numeric sub-components under 6 digits
-  (the whole component still scrubs), host labels below the
-  credential-like thresholds (a short subdomain key cannot be told
-  apart from a name), triple-or-deeper re-encoding, encoding
-  families not listed above (base85/ascii85, uuencode, punycode,
-  CSS escapes, decimal/binary byte lists, Morse code), named HTML
-  entities beyond common punctuation (numeric entities are covered),
-  and transformations that are not encodings at all (reversal,
-  ROT13, encryption, a secret split across separate echoes) are not
-  scrubbed. Past a total pattern budget (pathological aggregate
-  URLs), later components fall back to literal-only matching: the
-  plain echo still scrubs, exotic re-encodings of those components
-  may not.
+  after `-`/`_`, purely numeric sub-components under 6 digits, and
+  repeated-character sub-components under 8 characters (the whole
+  component still scrubs), host labels below the credential-like
+  thresholds (a short subdomain key cannot be told apart from a
+  name; `xn--` punycode labels and purely numeric labels are always
+  kept as names/IP parts, however long, so a credential encoded as
+  a punycode subdomain or a long numeric label is not redacted),
+  separator-interleaved echoes whose alphanumeric skeleton is under
+  6 characters, whose separator is itself a letter or digit, or
+  with a separator run longer than 8 characters between characters,
+  base64 with surrounding context in the UTF-16 forms and
+  offset/context forms of base32/base58, the percent-encoded
+  spelling of the mixed head/tail group of a context base64 or of a
+  `0x` byte list (the bulk still scrubs), triple-or-deeper
+  re-encoding, encoding families not listed above (base85/ascii85,
+  uuencode, punycode, CSS escapes, decimal/binary byte lists,
+  Morse code), named HTML entities beyond common punctuation
+  (numeric entities are covered), and transformations that are not
+  encodings at all (reversal, ROT13, encryption, a secret split
+  across separate echoes) are not scrubbed. Past a total pattern
+  budget (pathological aggregate URLs), later components fall back
+  to literal-only matching: the plain echo still scrubs, exotic
+  re-encodings of those components may not; the skeleton search
+  likewise skips a pass whose needle count × text length exceeds
+  its work budget (a huge component in a huge text).
 - **Malformed RPC payloads are reported as such**, not printed or
   mislabeled as request failures: non-JSON bodies, schema mismatches,
   out-of-range numeric fields (float/negative lamports, fee, balances,
@@ -313,8 +343,10 @@ framework) covering lamport/SOL formatting, base58 validation, log
 truncation, known-program lookup, RPC-URL redaction (bare credential
 components and sub-components echoed by RPC errors, re-encoded base64,
 credential-like host labels including hyphen/underscore forms, exotic
-encodings, NFKC compatibility variants, escape/format-interleaved
-secrets, very long components and aggregate query strings), scrubbing
+encodings, NFKC compatibility variants, escape/format- and
+separator-interleaved secrets, BOM and context/offset base64,
+grouped encodings and `0x` byte lists, periodic and very long
+components, aggregate query strings), scrubbing
 of successful output (logs and `meta.err`, ANSI/OSC-8 and
 invisible/format-character stripping), `meta: null`
 handling, exact token UI amounts, mint and owner changes, malformed RPC
