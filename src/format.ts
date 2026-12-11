@@ -155,91 +155,152 @@ export function redactRpcUrl(url: string): string {
 
 /**
  * Credential-bearing components of an RPC URL: userinfo username and
- * password (plus their base64 Basic-auth form), the last non-empty path
- * segment (where provider keys ride, e.g. `/v2/<key>`), any other
- * key-length path segment, matrix-parameter names and values
- * (`;key=<secret>`), query/fragment parameter names and values —
- * including a bare token with no `=` at all (`?<secret>`) or a token
- * riding as the parameter name (`?<secret>=`) — and the fragment
- * itself. Components shorter than 4 characters
- * are skipped so scrubbing them cannot mangle ordinary words in an
- * error message; real provider keys are far longer.
+ * password (plus their base64 forms — `user:pass` together and each
+ * part on its own), the last non-empty path segment (where provider
+ * keys ride, e.g. `/v2/<key>`), any other key-length path segment,
+ * matrix-parameter names and values (`;key=<secret>`), query/fragment
+ * parameter names and values — including a bare token with no `=` at
+ * all (`?<secret>`) or a token riding as the parameter name
+ * (`?<secret>=`) — and the fragment itself. Components shorter than 4
+ * characters are skipped so scrubbing them cannot mangle ordinary
+ * words in an error message; real provider keys are far longer.
  *
- * Each component is registered in every form an error might echo it:
- * the raw percent-encoded text as it appears in the URL, the decoded
- * text, and re-encodings of the decoded text (space as `+`, `%20`, or
- * literal; `+`/`/`/`=`/`&` and the unreserved punctuation `-`/`_`/`.`/`~`
- * literal or percent-encoded; percent-hex in either case).
- * `URLSearchParams` alone is not enough here: it decodes
- * `abc%2Bdef` to `abc+def`, so the raw form an RPC echoes back would
- * never be registered.
+ * Each component becomes a regex pattern rather than a list of
+ * enumerated re-encodings. `URLSearchParams` alone is not enough here:
+ * it decodes `abc%2Bdef` to `abc+def`, so the raw form an RPC echoes
+ * back would never be registered. The pattern therefore covers the
+ * raw percent-encoded text as it appears in the URL and, per decoded
+ * character, every form an error might echo it in: literal, or
+ * percent-encoded UTF-8 bytes (space also as `+`). Percent-hex case
+ * is insignificant and may flip per escape independently — an echo of
+ * `abc%2bdef%2F123456` mixes cases within one credential — so each
+ * hex digit matches either case. Building the pattern character by
+ * character also means a long secret's tail is covered however it is
+ * re-encoded; enumerating whole-string variants would need a cap,
+ * and everything past the cap would leak in re-encoded form.
  */
 const MIN_CREDENTIAL_COMPONENT = 4;
 
-function credentialComponents(url: string): string[] {
-  const components = new Set<string>();
-  const register = (candidate: string) => {
+interface CredentialPattern {
+  regex: RegExp;
+  /** Approximate matched length, longest first when scrubbing. */
+  length: number;
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** Regex fragment for one percent-escape, hex digits in either case. */
+function percentEscapePattern(byte: number): string {
+  const hex = byte.toString(16).padStart(2, "0");
+  const digit = (d: string) =>
+    /[a-f]/.test(d) ? `[${d}${d.toUpperCase()}]` : d;
+  return `%${digit(hex[0])}${digit(hex[1])}`;
+}
+
+/**
+ * Regex fragment matching `char` percent-encoded as UTF-8 bytes
+ * (`é` -> `%[cC]3%[aA]9`), or null for a lone surrogate, which has no
+ * UTF-8 encoding.
+ */
+function percentEncodedPattern(char: string): string | null {
+  const code = char.codePointAt(0) ?? 0;
+  if (code >= 0xd800 && code <= 0xdfff) return null;
+  return [...Buffer.from(char, "utf8")]
+    .map((byte) => percentEscapePattern(byte))
+    .join("");
+}
+
+/** Regex fragment matching one decoded character in any echoed form. */
+function decodedCharPattern(char: string): string {
+  const alternatives: string[] = [];
+  const percentEncoded = percentEncodedPattern(char);
+  // Longest first, so `%25` is consumed whole instead of as a literal
+  // `%` followed by `25`.
+  if (percentEncoded) alternatives.push(percentEncoded);
+  if (char === " ") alternatives.push("\\+");
+  alternatives.push(escapeRegExp(char));
+  const unique = [...new Set(alternatives)];
+  return unique.length === 1 ? unique[0] : `(?:${unique.join("|")})`;
+}
+
+function credentialPatterns(url: string): CredentialPattern[] {
+  const patterns = new Map<string, CredentialPattern>();
+  const addPattern = (source: string, length: number) => {
+    if (!patterns.has(source)) {
+      patterns.set(source, { regex: new RegExp(source, "g"), length });
+    }
+  };
+  const registerLiteral = (candidate: string) => {
     if (candidate.length >= MIN_CREDENTIAL_COMPONENT) {
-      components.add(candidate);
+      addPattern(escapeRegExp(candidate), candidate.length);
+    }
+  };
+  // Base64 forms: standard and URL-safe alphabets, with or without
+  // padding. An RPC echoing an Authorization header — or just the
+  // encoded username or password on its own — must not leak either.
+  const registerBase64 = (text: string) => {
+    if (!text) return;
+    const base64 = Buffer.from(text, "utf8").toString("base64");
+    const urlSafe = base64.replace(/\+/g, "-").replace(/\//g, "_");
+    for (const variant of [
+      base64,
+      base64.replace(/=+$/, ""),
+      urlSafe,
+      urlSafe.replace(/=+$/, ""),
+    ]) {
+      registerLiteral(variant);
     }
   };
   const add = (value: string | null | undefined) => {
     if (!value) return;
-    register(value);
+    if (value.length >= MIN_CREDENTIAL_COMPONENT) {
+      // Raw form as written, with percent-hex case free per escape.
+      let raw = "";
+      for (let i = 0; i < value.length; ) {
+        const escape = value.slice(i, i + 3);
+        if (/^%[0-9A-Fa-f]{2}$/.test(escape)) {
+          raw += percentEscapePattern(parseInt(escape.slice(1), 16));
+          i += 3;
+        } else {
+          raw += escapeRegExp(value[i]);
+          i += 1;
+        }
+      }
+      addPattern(raw, value.length);
+    }
     // Canonical decoded form: `+` is a space in form encoding, and
-    // percent-escapes decode. Either step may fail on malformed input;
-    // the raw form above is still registered.
+    // percent-escapes decode. Either step may fail on malformed
+    // input; the raw form above is still registered.
     let decoded: string;
     try {
       decoded = decodeURIComponent(value.replace(/\+/g, " "));
     } catch {
       return;
     }
-    // Re-encodings of the decoded form. The characters that differ
-    // between URL contexts are varied independently: a server echoing
-    // the credential may encode some of them and not others.
-    const choices: Record<string, string[]> = {
-      " ": [" ", "+", "%20"],
-      "+": ["+", "%2B"],
-      "/": ["/", "%2F"],
-      "=": ["=", "%3D"],
-      "&": ["&", "%26"],
-      "%": ["%", "%25"],
-      ":": [":", "%3A"],
-      "@": ["@", "%40"],
-      "?": ["?", "%3F"],
-      "#": ["#", "%23"],
-      // Unreserved punctuation: encoders are not required to escape
-      // these, but some do, and an echo in that form must still match.
-      "-": ["-", "%2D"],
-      "_": ["_", "%5F"],
-      ".": [".", "%2E"],
-      "~": ["~", "%7E"],
-    };
-    // Expand character by character, so e.g. a space re-encoded as `+`
-    // is not then mistaken for an original `+` and encoded again.
-    let variants = [""];
-    for (const char of decoded) {
-      const replacements =
-        variants.length > 8192 ? [char] : (choices[char] ?? [char]);
-      variants = variants.flatMap((variant) =>
-        replacements.map((replacement) => variant + replacement),
+    if (decoded.length >= MIN_CREDENTIAL_COMPONENT) {
+      addPattern(
+        [...decoded].map(decodedCharPattern).join(""),
+        decoded.length,
       );
-    }
-    try {
-      variants.push(encodeURIComponent(decoded));
-    } catch {
-      // Lone surrogate in the decoded text; the variants above stand.
-    }
-    for (const variant of variants) {
-      register(variant);
-      // Percent-hex case is insignificant; an echo may flip it.
-      register(
-        variant.replace(/%[0-9A-Fa-f]{2}/g, (escape) => escape.toLowerCase()),
+    } else {
+      // Too short to scrub literally without mangling ordinary text,
+      // but its percent-encoded form is specific enough to scrub.
+      const parts = [...decoded].map((char) =>
+        char === " "
+          ? "(?:%20|\\+)"
+          : percentEncodedPattern(char),
       );
-      register(
-        variant.replace(/%[0-9A-Fa-f]{2}/g, (escape) => escape.toUpperCase()),
-      );
+      if (parts.every((part) => part !== null)) {
+        const percentLength = [...decoded].reduce(
+          (total, char) => total + Buffer.byteLength(char, "utf8") * 3,
+          0,
+        );
+        if (percentLength >= MIN_CREDENTIAL_COMPONENT) {
+          addPattern(parts.join(""), percentLength);
+        }
+      }
     }
   };
   const addKeyValues = (text: string) => {
@@ -271,18 +332,22 @@ function credentialComponents(url: string): string[] {
           return value;
         }
       };
-      const credentials = `${decode(parsed.username)}:${decode(parsed.password)}`;
+      const username = decode(parsed.username);
+      const password = decode(parsed.password);
+      const credentials = `${username}:${password}`;
       add(credentials);
-      // The Authorization: Basic form: an RPC echoing the header (or a
-      // proxy error quoting it) leaks the credential base64-encoded,
-      // with or without padding, standard or URL-safe alphabet.
-      const base64 = Buffer.from(credentials, "utf8").toString("base64");
-      register(base64);
-      register(base64.replace(/=+$/, ""));
-      register(base64.replace(/\+/g, "-").replace(/\//g, "_"));
-      register(
-        base64.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""),
-      );
+      // The Authorization: Basic form, and the username and password
+      // base64-encoded separately: an echo of either part alone
+      // (a proxy error quoting just the encoded password) leaks it.
+      registerBase64(credentials);
+      registerBase64(username);
+      registerBase64(password);
+      // The percent-encoded spellings, when they differ, are what a
+      // caller that base64-encodes the URL text verbatim would send.
+      if (parsed.username !== username) registerBase64(parsed.username);
+      if (parsed.password !== password) registerBase64(parsed.password);
+      const rawCredentials = `${parsed.username}:${parsed.password}`;
+      if (rawCredentials !== credentials) registerBase64(rawCredentials);
     }
     const segments = parsed.pathname.split("/").filter((s) => s.length > 0);
     segments.forEach((segment, i) => {
@@ -321,7 +386,9 @@ function credentialComponents(url: string): string[] {
     });
   }
   // Longest first, so a component that contains another is replaced whole.
-  return [...components].sort((a, b) => b.length - a.length);
+  return [...patterns.values()].sort(
+    (a, b) => b.length - a.length || b.regex.source.length - a.regex.source.length,
+  );
 }
 
 /**
@@ -341,8 +408,8 @@ export function redactRpcUrlInText(text: string, url: string): string {
   } catch {
     // url itself was unparseable; the component scrub below still applies.
   }
-  for (const component of credentialComponents(url)) {
-    result = result.split(component).join("<redacted>");
+  for (const pattern of credentialPatterns(url)) {
+    result = result.replace(pattern.regex, "<redacted>");
   }
   return result;
 }

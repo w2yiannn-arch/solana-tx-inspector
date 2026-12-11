@@ -981,3 +981,230 @@ test("decimals changing for the same mint are malformed", () => {
     summarizeTransaction("sig", fakeTx(meta(tb("100", 6), tb("200", 9)))),
   );
 });
+
+test("redaction scrubs mixed-case percent-hex escapes, per escape", () => {
+  // Two escapes, hex case flipped independently: neither the
+  // all-lowercase nor the all-uppercase spelling matches this echo.
+  for (const echoed of ["abc%2bdef%2F123456", "abc%2Bdef%2f123456"]) {
+    assert.equal(
+      redactRpcUrlInText(
+        `invalid api key ${echoed}`,
+        "https://rpc.example.com/?api-key=abc%2Bdef%2F123456",
+      ),
+      "invalid api key <redacted>",
+      echoed,
+    );
+  }
+  // Unicode credential: é is two UTF-8 bytes, so its percent form has
+  // two escapes whose hex case can mix; the literal form scrubs too.
+  for (const echoed of ["caf%C3%a9SECRET123", "caf%c3%A9SECRET123", "caféSECRET123"]) {
+    assert.equal(
+      redactRpcUrlInText(
+        `invalid api key ${echoed}`,
+        "https://rpc.example.com/?api-key=caf%C3%A9SECRET123",
+      ),
+      "invalid api key <redacted>",
+      echoed,
+    );
+  }
+  // A long secret with many encodable characters: re-encoding the
+  // tail (mixed hex case, or literal) must still scrub — coverage
+  // does not stop at an enumerated-variant cap.
+  const longSecret = `${"a+".repeat(20)}SECRET123456`;
+  const encoded = encodeURIComponent(longSecret);
+  let flip = 0;
+  const mixedCase = encoded.replace(/%2B/g, () =>
+    ++flip % 2 ? "%2b" : "%2B",
+  );
+  for (const echoed of [mixedCase, longSecret]) {
+    assert.equal(
+      redactRpcUrlInText(
+        `invalid api key ${echoed}`,
+        `https://rpc.example.com/?api-key=${encoded}`,
+      ),
+      "invalid api key <redacted>",
+    );
+  }
+});
+
+test("redaction scrubs base64 username and password separately", () => {
+  // Chosen so each base64 form contains `+` or `/` and padding,
+  // exercising the URL-safe and unpadded variants as well.
+  const username = "user>>??123";
+  const password = "SECRET123>>??";
+  const url =
+    `https://${encodeURIComponent(username)}:` +
+    `${encodeURIComponent(password)}@rpc.example.com/`;
+  for (const part of [username, password]) {
+    const base64 = Buffer.from(part).toString("base64");
+    const urlSafe = base64.replace(/\+/g, "-").replace(/\//g, "_");
+    assert.notEqual(urlSafe, base64);
+    assert.ok(base64.endsWith("="));
+    for (const echoed of [
+      base64,
+      base64.replace(/=+$/, ""),
+      urlSafe,
+      urlSafe.replace(/=+$/, ""),
+    ]) {
+      assert.equal(
+        redactRpcUrlInText(`auth rejected: ${echoed}`, url),
+        "auth rejected: <redacted>",
+        echoed,
+      );
+    }
+  }
+  // The plain password-only form from a simple userinfo URL.
+  assert.equal(
+    redactRpcUrlInText(
+      `echo ${Buffer.from("SECRET123").toString("base64")}`,
+      "https://user:SECRET123@rpc.example.com/",
+    ),
+    "echo <redacted>",
+  );
+});
+
+test("decimals changing across account indexes or on one side are malformed", () => {
+  const mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+  const owner = "11111111111111111111111111111111";
+  const tb = (accountIndex, amount, decimals) => ({
+    accountIndex,
+    mint,
+    owner,
+    uiTokenAmount: { amount, decimals, uiAmountString: "1" },
+  });
+  const meta = (preTokenBalances, postTokenBalances) => ({
+    err: null,
+    fee: 5_000,
+    preBalances: [10_000, 0],
+    postBalances: [5_000, 0],
+    preTokenBalances,
+    postTokenBalances,
+    innerInstructions: [],
+    logMessages: [],
+  });
+  const malformed = (fn, pattern) =>
+    assert.throws(
+      fn,
+      (error) =>
+        error instanceof MalformedRpcResponseError && pattern.test(error.message),
+    );
+
+  // Same mint, different accountIndex per side: the pre/post check at
+  // a single index never sees this pair.
+  malformed(
+    () =>
+      summarizeTransaction(
+        "sig",
+        fakeTx(meta([tb(0, "100", 6)], [tb(1, "200", 9)])),
+      ),
+    /token decimals for mint .* changed from 6 \(pre\) to 9 \(post\) \(accountIndex 0 vs 1\)/,
+  );
+  // Conflicting entries on a single side, either side.
+  malformed(
+    () =>
+      summarizeTransaction(
+        "sig",
+        fakeTx(meta([tb(0, "100", 6), tb(1, "100", 9)], [])),
+      ),
+    /changed from 6 \(pre\) to 9 \(pre\) \(accountIndex 0 vs 1\)/,
+  );
+  malformed(
+    () =>
+      summarizeTransaction(
+        "sig",
+        fakeTx(meta([], [tb(0, "100", 6), tb(1, "100", 9)])),
+      ),
+    /changed from 6 \(post\) to 9 \(post\) \(accountIndex 0 vs 1\)/,
+  );
+  // Consistent decimals across indexes and sides remain valid.
+  const ok = summarizeTransaction(
+    "sig",
+    fakeTx(
+      meta(
+        [tb(0, "100", 6), tb(1, "100", 6)],
+        [tb(0, "200", 6), tb(1, "300", 6)],
+      ),
+    ),
+  );
+  assert.equal(ok.tokenBalanceChanges.length, 2);
+});
+
+test("token balance with empty accountKeys is malformed, not a TypeError (stub)", async () => {
+  const mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+  const owner = "11111111111111111111111111111111";
+  const balance = {
+    accountIndex: 0,
+    mint,
+    owner,
+    uiTokenAmount: {
+      amount: "100",
+      decimals: 6,
+      uiAmount: 0.0001,
+      uiAmountString: "0.0001",
+    },
+  };
+  // Unit level: a MalformedRpcResponseError, never a bare TypeError
+  // from dereferencing keys[0].
+  const tx = fakeTx({
+    err: null,
+    fee: 5_000,
+    preBalances: [],
+    postBalances: [],
+    preTokenBalances: [balance],
+    postTokenBalances: [],
+    innerInstructions: [],
+    logMessages: [],
+  });
+  tx.transaction.message.accountKeys = [];
+  assert.throws(
+    () => summarizeTransaction("sig", tx),
+    (error) =>
+      error instanceof MalformedRpcResponseError &&
+      /preTokenBalances accountIndex 0 is out of range for 0 account keys/.test(
+        error.message,
+      ),
+  );
+
+  // CLI level via stub: labeled malformed, not "RPC request failed".
+  const stub = await startRpcStub(() => ({
+    result: {
+      slot: 1,
+      blockTime: 1_700_000_000,
+      meta: {
+        err: null,
+        fee: 5_000,
+        preBalances: [],
+        postBalances: [],
+        preTokenBalances: [balance],
+        postTokenBalances: [],
+        innerInstructions: [],
+        logMessages: [],
+      },
+      transaction: {
+        signatures: ["1".repeat(64)],
+        message: {
+          accountKeys: [],
+          instructions: [],
+          recentBlockhash: "11111111111111111111111111111111",
+        },
+      },
+    },
+  }));
+  try {
+    const result = await runCliAsync(
+      "tx",
+      "1".repeat(64),
+      "--rpc",
+      `http://127.0.0.1:${stub.port}/`,
+    );
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /malformed RPC response from/);
+    assert.match(
+      result.stderr,
+      /accountIndex 0 is out of range for 0 account keys/,
+    );
+    assert.ok(!/RPC request .* failed/.test(result.stderr));
+  } finally {
+    await stub.close();
+  }
+});

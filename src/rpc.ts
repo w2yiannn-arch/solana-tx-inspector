@@ -295,11 +295,20 @@ function validateTokenBalance(
   accountKeyCount: number,
   side: "pre" | "post",
 ): void {
-  assertNonNegativeInteger(
+  const accountIndex = assertNonNegativeInteger(
     balance.accountIndex,
     `${side}TokenBalances accountIndex`,
-    Math.max(accountKeyCount - 1, 0),
   );
+  // Strictly within the account keys: with zero keys, even index 0 is
+  // out of range. Clamping the ceiling to 0 let it through, and the
+  // later keys[index].pubkey dereference threw a TypeError that the
+  // CLI mislabeled as an RPC request failure.
+  if (accountIndex >= accountKeyCount) {
+    throw new MalformedRpcResponseError(
+      `${side}TokenBalances accountIndex ${accountIndex} is out of range ` +
+        `for ${accountKeyCount} account key${accountKeyCount === 1 ? "" : "s"}`,
+    );
+  }
   assertPublicKeyString(balance.mint, `${side}TokenBalances mint`);
   if (balance.owner !== undefined && balance.owner !== null) {
     assertPublicKeyString(balance.owner, `${side}TokenBalances owner`);
@@ -331,6 +340,17 @@ function tokenChanges(tx: ParsedTransactionWithMeta): TokenBalanceChange[] {
   // accountIndex on the same side: keying straight into the map let a
   // later entry silently overwrite an earlier one, so a malformed
   // first entry (or a conflicting second one) vanished without error.
+  //
+  // A mint's decimals are fixed at creation, so every entry for the
+  // same mint — across both sides and across account indexes — must
+  // agree. Checking only pre/post at the same index let a change
+  // slip through when the two sides sat at different indexes (or
+  // when both conflicting entries were on the same side), merging
+  // amounts under inconsistent decimals labels.
+  const decimalsByMint = new Map<
+    string,
+    { decimals: number; side: "pre" | "post"; accountIndex: number }
+  >();
   const collect = (balances: TokenBalance[], side: "pre" | "post") => {
     const seen = new Set<number>();
     for (const b of balances) {
@@ -341,6 +361,22 @@ function tokenChanges(tx: ParsedTransactionWithMeta): TokenBalanceChange[] {
         );
       }
       seen.add(b.accountIndex);
+      const known = decimalsByMint.get(b.mint);
+      if (known && known.decimals !== b.uiTokenAmount.decimals) {
+        throw new MalformedRpcResponseError(
+          `token decimals for mint ${b.mint} changed from ` +
+            `${known.decimals} (${known.side}) to ` +
+            `${b.uiTokenAmount.decimals} (${side}) ` +
+            `(accountIndex ${known.accountIndex} vs ${b.accountIndex})`,
+        );
+      }
+      if (!known) {
+        decimalsByMint.set(b.mint, {
+          decimals: b.uiTokenAmount.decimals,
+          side,
+          accountIndex: b.accountIndex,
+        });
+      }
       byIndex.set(b.accountIndex, { ...byIndex.get(b.accountIndex), [side]: b });
     }
   };
@@ -353,22 +389,8 @@ function tokenChanges(tx: ParsedTransactionWithMeta): TokenBalanceChange[] {
   )) {
     const ref = post ?? pre;
     if (!ref) continue;
-    // A mint's decimals are fixed at creation; pre/post disagreeing
-    // for the same mint is malformed data. Merging anyway would drop
-    // the change when the raw amounts match (the UI amounts differ)
-    // or mislabel the decimals when they do not.
-    if (
-      pre &&
-      post &&
-      pre.mint === post.mint &&
-      pre.uiTokenAmount.decimals !== post.uiTokenAmount.decimals
-    ) {
-      throw new MalformedRpcResponseError(
-        `token decimals for mint ${pre.mint} at accountIndex ${index} ` +
-          `changed from ${pre.uiTokenAmount.decimals} (pre) to ` +
-          `${post.uiTokenAmount.decimals} (post)`,
-      );
-    }
+    // Decimals consistency for the mint was enforced while collecting
+    // (see decimalsByMint above), so pre/post here always agree.
     const account = keys[index].pubkey.toBase58();
     const entry = (
       side: TokenBalance,

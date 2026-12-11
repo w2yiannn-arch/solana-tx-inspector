@@ -45,11 +45,14 @@ public mainnet RPC endpoint.
 - **30-second timeout** on each RPC request, so a hung endpoint cannot hang
   the CLI, and no automatic retry on HTTP 429 — a rate-limited endpoint
   fails once, promptly. Error messages redact the RPC URL to its scheme
-  and host, and credential components (userinfo and its base64 Basic-auth
-  form, the last path segment, matrix-parameter and query/fragment names
+  and host, and credential components (userinfo and its base64 forms —
+  `user:pass` together and the username and password separately, in
+  standard and URL-safe alphabets, with or without padding — the last
+  path segment, matrix-parameter and query/fragment names
   and values, including a bare query token with no `=`) are
   scrubbed as substrings from embedded error text too — in raw
-  percent-encoded, decoded, and re-encoded forms — so a provider API
+  percent-encoded, decoded, and re-encoded forms, with percent-hex
+  case free to mix per escape — so a provider API
   key echoed bare by an RPC error is redacted as well. Redaction covers
   components of at least 4 characters; it is a safety net for terminal
   output and logs, not a substitute for keeping keys secret.
@@ -58,8 +61,9 @@ public mainnet RPC endpoint.
   and out-of-range numeric fields (float/negative lamports, fee,
   balances, rent epoch, decimals, account index), non-base58
   mint/owner, non-decimal `uiAmountString`, duplicate token-balance
-  entries for one account, and decimals that change for the same mint
-  all fail with a
+  entries for one account, token balances pointing outside the
+  transaction's account keys, and decimals that change for the same
+  mint (across sides or account indexes) all fail with a
   `malformed RPC response` error. Token UI amounts are computed exactly
   from the raw amount and decimals, so a missing `uiAmountString` still
   displays the exact value.
