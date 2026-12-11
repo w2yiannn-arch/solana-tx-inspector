@@ -25,7 +25,8 @@
         "web3"
     ],
     "license": "MIT",
-    "main": "dist/cli.js",
+    "main": "dist/index.js",
+    "types": "dist/index.d.ts",
     "name": "solana-tx-inspector",
     "repository": {
         "type": "git",

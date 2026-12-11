@@ -5,7 +5,12 @@ import {
   type ParsedTransactionWithMeta,
   type TokenBalance,
 } from "@solana/web3.js";
-import { decodeBase58, formatBlockTime, lamportsToSol } from "./format";
+import {
+  decodeBase58,
+  formatBlockTime,
+  lamportsToSol,
+  truncateForDisplay,
+} from "./format";
 import { knownProgramName } from "./programs";
 
 export const DEFAULT_RPC_URL = "https://api.mainnet-beta.solana.com";
@@ -30,7 +35,12 @@ export interface SolBalanceChange {
 export interface TokenBalanceChange {
   account: string;
   mint: string;
+  /** Post-transaction owner (or pre, when the account closed). */
   owner: string | null;
+  /** Owner before the transaction, when reported. */
+  preOwner: string | null;
+  /** Owner after the transaction, when reported. */
+  postOwner: string | null;
   preAmount: string | null;
   postAmount: string | null;
   /**
@@ -168,14 +178,20 @@ export function createConnection(rpcUrl: string): Connection {
  * Validate a numeric RPC field that must be a non-negative integer
  * (lamports, fee, balances, rentEpoch, decimals, accountIndex, ...).
  * web3.js's response validation only checks `number`, so a float or
- * negative value would otherwise be printed as-is with exit 0. The
- * default ceiling is 2^64: u64 fields arrive as JSON numbers, and
- * u64::MAX itself parses to exactly 2^64.
+ * negative value would otherwise be printed as-is with exit 0.
+ *
+ * The default ceiling is Number.MAX_SAFE_INTEGER: u64 fields arrive as
+ * JSON numbers, so a value beyond 2^53 - 1 has already lost precision
+ * when parsed (u64::MAX itself parses to exactly 2^64) and printing it
+ * would present an inexact number as exact. Such a payload is reported
+ * as malformed instead. The one exception is rentEpoch, whose
+ * u64::MAX rent-exempt sentinel is recognized and reported exactly as
+ * a string (see formatRentEpoch), so it passes an explicit 2^64 cap.
  */
 function assertNonNegativeInteger(
   value: unknown,
   label: string,
-  max: number = 2 ** 64,
+  max: number = Number.MAX_SAFE_INTEGER,
 ): number {
   if (
     typeof value !== "number" ||
@@ -183,8 +199,11 @@ function assertNonNegativeInteger(
     value < 0 ||
     value > max
   ) {
+    const shown = truncateForDisplay(
+      JSON.stringify(value) ?? String(value),
+    );
     throw new MalformedRpcResponseError(
-      `${label} ${JSON.stringify(value) ?? String(value)} is not an integer in the range 0..${max}`,
+      `${label} ${shown} is not an integer in the range 0..${max}`,
     );
   }
   return value;
@@ -194,10 +213,7 @@ function assertNonNegativeInteger(
 function assertPublicKeyString(value: unknown, label: string): string {
   const decoded = typeof value === "string" ? decodeBase58(value) : null;
   if (!decoded || decoded.length !== 32) {
-    const shown =
-      typeof value === "string" && value.length > 64
-        ? `${value.slice(0, 64)}…`
-        : String(value);
+    const shown = truncateForDisplay(String(value));
     throw new MalformedRpcResponseError(
       `${label} "${shown}" is not a base58 public key (32 bytes)`,
     );
@@ -218,7 +234,28 @@ function collectPrograms(tx: ParsedTransactionWithMeta): ProgramCall[] {
   for (const ix of tx.transaction.message.instructions) {
     add(ix.programId.toBase58(), "outer");
   }
+  const outerCount = tx.transaction.message.instructions.length;
+  const seenInnerIndexes = new Set<number>();
   for (const inner of tx.meta?.innerInstructions ?? []) {
+    // The index names the outer instruction these CPI calls belong to;
+    // an out-of-range or repeated index is malformed data, not a call
+    // list to print as if it were real.
+    const index = assertNonNegativeInteger(
+      inner.index,
+      "innerInstructions index",
+    );
+    if (index >= outerCount) {
+      throw new MalformedRpcResponseError(
+        `innerInstructions index ${index} is out of range for ` +
+          `${outerCount} outer instruction${outerCount === 1 ? "" : "s"}`,
+      );
+    }
+    if (seenInnerIndexes.has(index)) {
+      throw new MalformedRpcResponseError(
+        `innerInstructions has duplicate entries for index ${index}`,
+      );
+    }
+    seenInnerIndexes.add(index);
     for (const ix of inner.instructions) {
       add(ix.programId.toBase58(), "inner");
     }
@@ -228,8 +265,19 @@ function collectPrograms(tx: ParsedTransactionWithMeta): ProgramCall[] {
 
 function solChanges(tx: ParsedTransactionWithMeta): SolBalanceChange[] {
   const keys = tx.transaction.message.accountKeys;
-  const pre = tx.meta?.preBalances ?? [];
-  const post = tx.meta?.postBalances ?? [];
+  if (!tx.meta) return [];
+  const pre = tx.meta.preBalances ?? [];
+  const post = tx.meta.postBalances ?? [];
+  // Balances are parallel to accountKeys by definition. A shorter,
+  // longer, or empty array (or filled balances with no account keys)
+  // is malformed RPC data: silently skipping the unmatched accounts
+  // would present an incomplete summary as a successful inspection.
+  if (pre.length !== keys.length || post.length !== keys.length) {
+    throw new MalformedRpcResponseError(
+      `preBalances/postBalances lengths ${pre.length}/${post.length} do not ` +
+        `match ${keys.length} account key${keys.length === 1 ? "" : "s"}`,
+    );
+  }
   pre.forEach((value, i) =>
     assertNonNegativeInteger(value, `preBalances[${i}]`),
   );
@@ -238,9 +286,6 @@ function solChanges(tx: ParsedTransactionWithMeta): SolBalanceChange[] {
   );
   const changes: SolBalanceChange[] = [];
   for (let i = 0; i < keys.length; i++) {
-    // A balances array shorter than accountKeys is malformed RPC data;
-    // skip the account instead of fabricating a zero balance for it.
-    if (pre[i] === undefined || post[i] === undefined) continue;
     const preLamports = pre[i];
     const postLamports = post[i];
     const delta = postLamports - preLamports;
@@ -259,14 +304,23 @@ function solChanges(tx: ParsedTransactionWithMeta): SolBalanceChange[] {
 }
 
 /** Parse a raw token amount, or fail as a malformed RPC response. */
+const U64_MAX_BIGINT = 2n ** 64n - 1n;
+
 function parseRawAmount(amount: string): bigint {
-  if (!/^\d+$/.test(amount)) {
-    const shown = amount.length > 64 ? `${amount.slice(0, 64)}…` : amount;
+  if (typeof amount !== "string" || !/^\d+$/.test(amount)) {
     throw new MalformedRpcResponseError(
-      `token amount "${shown}" is not a non-negative integer string`,
+      `token amount "${truncateForDisplay(String(amount))}" is not a non-negative integer string`,
     );
   }
-  return BigInt(amount);
+  const value = BigInt(amount);
+  // Token amounts are u64 on chain; anything larger is malformed data,
+  // not a balance to print.
+  if (value > U64_MAX_BIGINT) {
+    throw new MalformedRpcResponseError(
+      `token amount "${truncateForDisplay(amount)}" exceeds the u64 maximum ${U64_MAX_BIGINT}`,
+    );
+  }
+  return value;
 }
 
 /**
@@ -326,7 +380,7 @@ function validateTokenBalance(
     (typeof uiAmountString !== "string" ||
       !/^\d+(\.\d+)?$/.test(uiAmountString))
   ) {
-    const shown = String(uiAmountString).slice(0, 64);
+    const shown = truncateForDisplay(String(uiAmountString));
     throw new MalformedRpcResponseError(
       `${side}TokenBalances uiAmountString "${shown}" is not a decimal string`,
     );
@@ -395,10 +449,16 @@ function tokenChanges(tx: ParsedTransactionWithMeta): TokenBalanceChange[] {
     const entry = (
       side: TokenBalance,
       amounts: { preAmount: string | null; postAmount: string | null },
+      owners: { preOwner: string | null; postOwner: string | null } = {
+        preOwner: pre?.owner ?? null,
+        postOwner: post?.owner ?? null,
+      },
     ): TokenBalanceChange => ({
       account,
       mint: side.mint,
-      owner: side.owner ?? null,
+      owner: owners.postOwner ?? owners.preOwner,
+      preOwner: owners.preOwner,
+      postOwner: owners.postOwner,
       preAmount: amounts.preAmount,
       postAmount: amounts.postAmount,
       // UI amounts are computed exactly from amount + decimals, so a
@@ -426,17 +486,34 @@ function tokenChanges(tx: ParsedTransactionWithMeta): TokenBalanceChange[] {
       parseRawAmount(pre.uiTokenAmount.amount);
       parseRawAmount(post.uiTokenAmount.amount);
       changes.push(
-        entry(pre, { preAmount: pre.uiTokenAmount.amount, postAmount: null }),
-        entry(post, { preAmount: null, postAmount: post.uiTokenAmount.amount }),
+        entry(
+          pre,
+          { preAmount: pre.uiTokenAmount.amount, postAmount: null },
+          { preOwner: pre.owner ?? null, postOwner: null },
+        ),
+        entry(
+          post,
+          { preAmount: null, postAmount: post.uiTokenAmount.amount },
+          { preOwner: null, postOwner: post.owner ?? null },
+        ),
       );
       continue;
     }
 
     const preAmount = pre?.uiTokenAmount.amount ?? null;
     const postAmount = post?.uiTokenAmount.amount ?? null;
+    // An owner change (SetAuthority) is a change even when the amount
+    // does not move; showing only the post owner would hide it. A
+    // missing owner on one side is unreported data, not a change.
+    const ownerChanged = Boolean(
+      pre?.owner && post?.owner && pre.owner !== post.owner,
+    );
     // Skip zero changes, as with SOL: equal amounts, and an account that
     // appears/disappears holding exactly zero (missing side counts as 0).
-    if (parseRawAmount(preAmount ?? "0") === parseRawAmount(postAmount ?? "0")) {
+    if (
+      !ownerChanged &&
+      parseRawAmount(preAmount ?? "0") === parseRawAmount(postAmount ?? "0")
+    ) {
       continue;
     }
     changes.push(entry(ref, { preAmount, postAmount }));
@@ -451,6 +528,45 @@ export function summarizeTransaction(
 ): TxSummary {
   const meta = tx.meta;
   assertNonNegativeInteger(tx.slot, "slot");
+  // The response must be the transaction that was asked for. (When a
+  // caller constructs a summary without signatures, there is nothing
+  // to check against; a present-but-different first signature is
+  // malformed data, not a summary to print under the requested name.)
+  if (
+    tx.transaction.signatures !== undefined &&
+    (!Array.isArray(tx.transaction.signatures) ||
+      tx.transaction.signatures.length === 0)
+  ) {
+    throw new MalformedRpcResponseError(
+      "response transaction has no signatures",
+    );
+  }
+  const responseSignature = tx.transaction.signatures?.[0];
+  if (
+    responseSignature !== undefined &&
+    responseSignature !== null &&
+    responseSignature !== signature
+  ) {
+    throw new MalformedRpcResponseError(
+      `response signature "${truncateForDisplay(String(responseSignature))}" ` +
+        `does not match the requested signature "${truncateForDisplay(signature)}"`,
+    );
+  }
+  // Block time is whole Unix seconds; a negative or fractional value
+  // is malformed data, not a date to render.
+  if (tx.blockTime !== undefined && tx.blockTime !== null) {
+    assertNonNegativeInteger(tx.blockTime, "blockTime");
+  }
+  if (
+    meta?.logMessages !== undefined &&
+    meta?.logMessages !== null &&
+    (!Array.isArray(meta.logMessages) ||
+      meta.logMessages.some((line) => typeof line !== "string"))
+  ) {
+    throw new MalformedRpcResponseError(
+      "logMessages is not an array of strings",
+    );
+  }
   const fee =
     meta?.fee === undefined || meta?.fee === null
       ? null
@@ -465,7 +581,14 @@ export function summarizeTransaction(
         );
   return {
     signature,
-    status: !meta ? "unknown" : meta.err ? "failed" : "success",
+    // Any present err value — including "", 0, or false — means the
+    // transaction failed; only null/undefined is success. Truthiness
+    // reported meta.err = "" as a successful transaction.
+    status: !meta
+      ? "unknown"
+      : meta.err !== null && meta.err !== undefined
+        ? "failed"
+        : "success",
     error: meta?.err ?? null,
     slot: tx.slot,
     blockTime: tx.blockTime ?? null,
@@ -575,11 +698,11 @@ export async function fetchAccountSummary(
   // rentEpoch is malformed data, not a balance to print.
   assertNonNegativeInteger(info.lamports, "lamports");
   if (info.rentEpoch !== undefined && info.rentEpoch !== null) {
-    assertNonNegativeInteger(info.rentEpoch, "rentEpoch");
+    assertNonNegativeInteger(info.rentEpoch, "rentEpoch", 2 ** 64);
   }
   if (typeof info.executable !== "boolean") {
     throw new MalformedRpcResponseError(
-      `executable ${JSON.stringify(info.executable) ?? String(info.executable)} is not a boolean`,
+      `executable ${truncateForDisplay(JSON.stringify(info.executable) ?? String(info.executable))} is not a boolean`,
     );
   }
   const owner = info.owner.toBase58();

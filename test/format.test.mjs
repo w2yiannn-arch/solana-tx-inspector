@@ -81,3 +81,26 @@ test("known programs resolve to names", () => {
     "Compute Budget Program (ComputeBudget111111111111111111111111111111)",
   );
 });
+
+test("truncateLogs clamps nonsensical limits", () => {
+  const logs = ["a", "b", "c"];
+  assert.deepEqual(truncateLogs(logs, -1), { lines: [], omitted: 3 });
+  assert.deepEqual(truncateLogs(logs, 0), { lines: [], omitted: 3 });
+  assert.deepEqual(truncateLogs(logs, 1), { lines: ["a"], omitted: 2 });
+  assert.deepEqual(truncateLogs(logs, Number.NaN), {
+    lines: ["a", "b", "c"],
+    omitted: 0,
+  });
+});
+
+test("validateSignature/validateAddress bound length and truncate echoes", () => {
+  const huge = "1".repeat(60_000);
+  const started = Date.now();
+  const error = validateSignature(huge);
+  assert.ok(Date.now() - started < 1_000, "no quadratic decode of huge input");
+  assert.match(error, /too long/);
+  assert.ok(error.length < 200, "error does not echo the whole input");
+  assert.match(validateAddress("1".repeat(500)), /too long/);
+  // Control characters in the echoed value are neutralized.
+  assert.ok(!validateSignature("\u001b[31mred").includes("\u001b"));
+});

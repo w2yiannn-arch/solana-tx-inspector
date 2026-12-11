@@ -312,14 +312,19 @@ test("malformed RPC data is guarded, not fabricated or mislabeled", () => {
       error instanceof MalformedRpcResponseError &&
       /token amount "abc" is not a non-negative integer string/.test(error.message),
   );
-  // Balances shorter than accountKeys: skip, never fabricate a zero.
-  const short = summarizeTransaction(
-    "sig",
-    fakeTx({ ...baseMeta, preBalances: [100], postBalances: [90, 50] }),
-  );
-  assert.deepEqual(
-    short.solBalanceChanges.map((c) => c.account),
-    ["AccountA111111111111111111111111111111111"],
+  // Balances not parallel to accountKeys are malformed, never
+  // silently skipped into an incomplete-but-successful summary.
+  assert.throws(
+    () =>
+      summarizeTransaction(
+        "sig",
+        fakeTx({ ...baseMeta, preBalances: [100], postBalances: [90, 50] }),
+      ),
+    (error) =>
+      error instanceof MalformedRpcResponseError &&
+      /preBalances\/postBalances lengths 1\/2 do not match 2 account keys/.test(
+        error.message,
+      ),
   );
   // Out-of-range / NaN block time: unavailable, not a RangeError.
   assert.equal(formatBlockTime(Number.NaN), "unavailable");
@@ -1204,6 +1209,498 @@ test("token balance with empty accountKeys is malformed, not a TypeError (stub)"
       /accountIndex 0 is out of range for 0 account keys/,
     );
     assert.ok(!/RPC request .* failed/.test(result.stderr));
+  } finally {
+    await stub.close();
+  }
+});
+
+test("redaction: literal + echoed as %2B scrubs in query, password, and path", () => {
+  for (const url of [
+    "https://rpc.example.com/?api-key=abc+def123456",
+    "https://user:abc+def123456@rpc.example.com/",
+    "https://rpc.example.com/v2/abc+def123456",
+  ]) {
+    assert.equal(
+      redactRpcUrlInText("invalid api key abc%2Bdef123456", url),
+      "invalid api key <redacted>",
+      url,
+    );
+    // The form-decoded (space) reading scrubs too.
+    assert.equal(
+      redactRpcUrlInText("invalid api key abc def123456", url),
+      "invalid api key <redacted>",
+      url,
+    );
+  }
+});
+
+test("redaction: re-encoded base64 userinfo scrubs (percent, form, MIME)", () => {
+  const username = "user>>??123";
+  const password = "SECRET123>>??longpasswordvalue1234567890>>??extra";
+  const url =
+    `https://${encodeURIComponent(username)}:` +
+    `${encodeURIComponent(password)}@rpc.example.com/`;
+  const basic = Buffer.from(`${username}:${password}`).toString("base64");
+  const passwordOnly = Buffer.from(password).toString("base64");
+  assert.ok(basic.includes("+") && basic.includes("/"));
+  assert.ok(basic.length > 76);
+  const mime = basic.replace(/(.{76})/g, "$1\r\n");
+  for (const echoed of [
+    encodeURIComponent(basic),
+    basic.replace(/\+/g, " "),
+    encodeURIComponent(passwordOnly),
+    passwordOnly.replace(/\+/g, " "),
+    mime,
+    basic.replace(/(.{20})/g, "$1\n"),
+  ]) {
+    assert.equal(
+      redactRpcUrlInText(`auth rejected: ${echoed}`, url),
+      "auth rejected: <redacted>",
+    );
+  }
+});
+
+test("redaction: sub-components after internal delimiters scrub bare", () => {
+  const secret = "SECRET123456";
+  const urls = [
+    `https://rpc.example.com/api_key=${secret}`,
+    `https://rpc.example.com/api_key:${secret}/rpc`,
+    `https://rpc.example.com/#/key/${secret}`,
+    `https://rpc.example.com/?k=user:${secret}`,
+    `https://rpc.example.com/?k=prefix/${secret}`,
+    `https://rpc.example.com/?a=1?key=${secret}`,
+    `https://rpc.example.com/?api_key%3D${secret}`,
+    `https://rpc.example.com/v2/.${secret}`,
+    `https://rpc.example.com/v2/${secret}.json`,
+    `https://rpc.example.com/?k=prefix_${secret}`,
+    `https://rpc.example.com/?k=prefix-${secret}`,
+  ];
+  for (const url of urls) {
+    assert.equal(
+      redactRpcUrlInText(`invalid api key ${secret}`, url),
+      "invalid api key <redacted>",
+      url,
+    );
+  }
+  // Both sides of a comma pair are credentials.
+  assert.equal(
+    redactRpcUrlInText(
+      `echo ${secret} and OTHER123456`,
+      `https://rpc.example.com/?k=${secret},OTHER123456`,
+    ),
+    "echo <redacted> and <redacted>",
+  );
+  // Label words arising as sub-components do not mangle ordinary text.
+  assert.equal(
+    redactRpcUrlInText(
+      "invalid json from solana rpc",
+      `https://rpc.example.com/solana/${secret}.json`,
+    ),
+    "invalid json from solana rpc",
+  );
+  // `-`/`_` only split for credential-like pieces, so vocabulary in
+  // ordinary values is not registered.
+  assert.equal(
+    redactRpcUrlInText(
+      "the name and beta are fine",
+      "https://rpc.example.com/?k=user-name&x=mainnet-beta",
+    ),
+    "the name and beta are fine",
+  );
+});
+
+test("redaction: credential-like host labels are redacted and scrubbed", () => {
+  const url = "https://SECRETKEY123456.rpc.example.com/";
+  assert.equal(redactRpcUrl(url), "https://<redacted>.rpc.example.com/");
+  assert.equal(
+    redactRpcUrlInText("invalid api key SECRETKEY123456", url),
+    "invalid api key <redacted>",
+  );
+  // Unparseable / opaque authority that is a bare credential.
+  assert.equal(redactRpcUrl("apikey://SECRET123456"), "apikey://<redacted>/");
+  assert.equal(
+    redactRpcUrlInText("echo SECRET123456", "apikey://SECRET123456"),
+    "echo <redacted>",
+  );
+  // Ordinary hostnames stay identifiable.
+  assert.equal(
+    redactRpcUrl("https://api.mainnet-beta.solana.com"),
+    "https://api.mainnet-beta.solana.com/",
+  );
+  assert.equal(
+    redactRpcUrl("https://mainnet.helius-rpc.com/?api-key=SECRET123456"),
+    "https://mainnet.helius-rpc.com/",
+  );
+});
+
+test("redaction: exotic encodings scrub (base64/hex, double, entities, unicode)", () => {
+  const secret = "SECRET123456";
+  const query = `https://rpc.example.com/?api-key=${secret}`;
+  const path = `https://rpc.example.com/v2/${secret}`;
+  const cases = [
+    // Base64 / hex of a query or path key.
+    [Buffer.from(secret).toString("base64"), query],
+    [Buffer.from(secret).toString("base64"), path],
+    [Buffer.from(secret).toString("hex"), query],
+    [Buffer.from(secret).toString("hex").toUpperCase(), path],
+    // Double percent-encoding.
+    ["abc%252Bdef123456", "https://rpc.example.com/?api-key=abc%2Bdef123456"],
+    // Case-flipped echo.
+    ["sEcReT123456", query],
+    // HTML entities, numeric and named.
+    ["abc&#43;def123456", "https://rpc.example.com/?api-key=abc+def123456"],
+    ["abc&#x2b;def123456", "https://rpc.example.com/?api-key=abc+def123456"],
+    ["abc&plus;def123456", "https://rpc.example.com/?api-key=abc+def123456"],
+    // JSON escape.
+    ["abc\\u002bdef123456", "https://rpc.example.com/?api-key=abc+def123456"],
+    // NFD decomposition of a composed character.
+    ["cafe\u0301SECRET123", "https://rpc.example.com/?api-key=caf%C3%A9SECRET123"],
+    // Fullwidth form.
+    ["ａｂｃ＋ｄｅｆ123456", "https://rpc.example.com/?api-key=abc+def123456"],
+    // Legacy %uXXXX.
+    ["caf%u00e9SECRET123", "https://rpc.example.com/?api-key=caf%C3%A9SECRET123"],
+    // Overlong UTF-8 percent-encoding of "/".
+    ["abc%C0%AFdef123456", "https://rpc.example.com/?api-key=abc%2Fdef123456"],
+    ["abc%E0%80%AFdef123456", "https://rpc.example.com/?api-key=abc%2Fdef123456"],
+    // Base64 of ":pass".
+    [
+      Buffer.from(`:${secret}`).toString("base64"),
+      `https://user:${secret}@rpc.example.com/`,
+    ],
+    // Non-final path segment under the old 16-character threshold.
+    ["AbC123xYz", "https://rpc.example.com/AbC123xYz/rpc"],
+  ];
+  for (const [echoed, url] of cases) {
+    assert.equal(
+      redactRpcUrlInText(`echo ${echoed}`, url),
+      "echo <redacted>",
+      `${echoed} via ${url}`,
+    );
+  }
+});
+
+/** A stub getTransaction result whose logs/error echo the RPC key. */
+function txResultWithEcho(overrides = {}) {
+  return {
+    result: {
+      slot: 1,
+      blockTime: 1_700_000_000,
+      meta: {
+        err: null,
+        fee: 5_000,
+        preBalances: [10_000],
+        postBalances: [5_000],
+        preTokenBalances: [],
+        postTokenBalances: [],
+        innerInstructions: [],
+        logMessages: ["Program log: key is SECRETKEY123"],
+        ...overrides,
+      },
+      transaction: {
+        signatures: ["1".repeat(64)],
+        message: {
+          accountKeys: [
+            {
+              pubkey: "11111111111111111111111111111111",
+              signer: true,
+              writable: true,
+            },
+          ],
+          instructions: [],
+          recentBlockhash: "11111111111111111111111111111111",
+        },
+      },
+    },
+  };
+}
+
+test("CLI scrubs successful output: logs and meta.err, text and --json", async () => {
+  const stub = await startRpcStub(() =>
+    txResultWithEcho({
+      err: { InstructionError: [0, { Custom: "key SECRETKEY123" }] },
+      logMessages: [
+        "Program log: key is SECRETKEY123",
+        "\u001b[31mred\u001b[0m \u001b]8;;https://evil.example\u0007click\u001b]8;;\u0007",
+      ],
+    }),
+  );
+  try {
+    const rpc = `http://127.0.0.1:${stub.port}/v2/SECRETKEY123`;
+    for (const extra of [[], ["--json"]]) {
+      const result = await runCliAsync("tx", "1".repeat(64), ...extra, "--rpc", rpc);
+      assert.equal(result.status, 0);
+      assert.ok(!result.stdout.includes("SECRETKEY123"), result.stdout);
+      assert.ok(!result.stdout.includes("\u001b"), "no ANSI escapes survive");
+      assert.ok(!result.stdout.includes("evil.example"), "no OSC-8 target");
+      assert.ok(result.stdout.includes("<redacted>"));
+      if (extra.length) {
+        const parsed = JSON.parse(result.stdout); // JSON stays valid
+        assert.equal(parsed.status, "failed");
+        assert.ok(parsed.logMessages[0].includes("<redacted>"));
+      } else {
+        assert.match(result.stdout, /Status:\s+failed/);
+      }
+    }
+  } finally {
+    await stub.close();
+  }
+});
+
+test("malformed: balance alignment, u64 amount, blockTime, err, inner index", () => {
+  const mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+  const owner = "11111111111111111111111111111111";
+  const tb = (amount) => ({
+    accountIndex: 0,
+    mint,
+    owner,
+    uiTokenAmount: { amount, decimals: 6, uiAmountString: "1" },
+  });
+  const meta = (overrides = {}) => ({
+    err: null,
+    fee: 5_000,
+    preBalances: [10_000, 0],
+    postBalances: [5_000, 0],
+    preTokenBalances: [],
+    postTokenBalances: [],
+    innerInstructions: [],
+    logMessages: [],
+    ...overrides,
+  });
+  const malformed = (fn, pattern) =>
+    assert.throws(
+      fn,
+      (error) =>
+        error instanceof MalformedRpcResponseError && pattern.test(error.message),
+    );
+
+  // Balances shorter / longer / empty against accountKeys, and filled
+  // balances with no account keys at all.
+  for (const [pre, post] of [
+    [[100], [90, 50]],
+    [[100, 0, 0], [90, 50, 0]],
+    [[], []],
+    [[100, 0], []],
+  ]) {
+    malformed(
+      () => summarizeTransaction("sig", fakeTx(meta({ preBalances: pre, postBalances: post }))),
+      /preBalances\/postBalances lengths .* do not match 2 account keys/,
+    );
+  }
+  const noKeys = fakeTx(meta({ preBalances: [100], postBalances: [90] }));
+  noKeys.transaction.message.accountKeys = [];
+  malformed(
+    () => summarizeTransaction("sig", noKeys),
+    /lengths 1\/1 do not match 0 account keys/,
+  );
+
+  // Token amount above u64::MAX; exactly u64::MAX stays valid.
+  malformed(
+    () =>
+      summarizeTransaction(
+        "sig",
+        fakeTx(meta({ postTokenBalances: [tb("18446744073709551616")] })),
+      ),
+    /exceeds the u64 maximum/,
+  );
+  const maxOk = summarizeTransaction(
+    "sig",
+    fakeTx(
+      meta({
+        preTokenBalances: [tb("0")],
+        postTokenBalances: [tb("18446744073709551615")],
+      }),
+    ),
+  );
+  assert.equal(maxOk.tokenBalanceChanges[0].postAmount, "18446744073709551615");
+
+  // Negative / fractional blockTime.
+  for (const blockTime of [-1, 1.5]) {
+    const tx = fakeTx(meta());
+    tx.blockTime = blockTime;
+    malformed(() => summarizeTransaction("sig", tx), /blockTime .* is not an integer/);
+  }
+
+  // meta.err present but falsy is still a failed transaction.
+  for (const err of ["", 0, false]) {
+    assert.equal(summarizeTransaction("sig", fakeTx(meta({ err }))).status, "failed");
+  }
+  assert.equal(summarizeTransaction("sig", fakeTx(meta({ err: null }))).status, "success");
+
+  // Inner-instruction index outside the outer instructions.
+  malformed(
+    () =>
+      summarizeTransaction(
+        "sig",
+        fakeTx(meta({ innerInstructions: [{ index: 999, instructions: [] }] })),
+      ),
+    /innerInstructions index 999 is out of range for 0 outer instructions/,
+  );
+
+  // Response signature different from the requested one.
+  const mismatched = fakeTx(meta());
+  mismatched.transaction.signatures = ["2".repeat(64)];
+  malformed(
+    () => summarizeTransaction("sig", mismatched),
+    /does not match the requested signature/,
+  );
+
+  // Inexact magnitudes (2^64) are malformed, not printed as exact.
+  const bigSlot = fakeTx(meta());
+  bigSlot.slot = 2 ** 64;
+  malformed(() => summarizeTransaction("sig", bigSlot), /slot .* is not an integer/);
+  malformed(
+    () => summarizeTransaction("sig", fakeTx(meta({ fee: 2 ** 64 }))),
+    /fee .* is not an integer/,
+  );
+  malformed(
+    () =>
+      summarizeTransaction(
+        "sig",
+        fakeTx(meta({ preBalances: [2 ** 64, 0] })),
+      ),
+    /preBalances\[0\] .* is not an integer/,
+  );
+});
+
+test("malformed: account lamports at 2^64 are not printed inexactly", async () => {
+  const owner = "11111111111111111111111111111111";
+  const fakeConnection = (info) => ({ getAccountInfo: async () => info });
+  await assert.rejects(
+    fetchAccountSummary(
+      fakeConnection({
+        lamports: 2 ** 64,
+        owner: { toBase58: () => owner },
+        executable: false,
+        data: Buffer.alloc(0),
+        rentEpoch: 42,
+      }),
+      owner,
+    ),
+    (error) =>
+      error instanceof MalformedRpcResponseError && /lamports/.test(error.message),
+  );
+});
+
+test("token owner change (SetAuthority) is reported, even at equal amount", () => {
+  const mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+  const oldOwner = "11111111111111111111111111111111";
+  const newOwner = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+  const tb = (owner, amount) => ({
+    accountIndex: 0,
+    mint,
+    owner,
+    uiTokenAmount: { amount, decimals: 6, uiAmountString: "1" },
+  });
+  const meta = (pre, post) => ({
+    err: null,
+    fee: 5_000,
+    preBalances: [10_000, 0],
+    postBalances: [5_000, 0],
+    preTokenBalances: [pre],
+    postTokenBalances: [post],
+    innerInstructions: [],
+    logMessages: [],
+  });
+  const changed = summarizeTransaction(
+    "sig",
+    fakeTx(meta(tb(oldOwner, "100"), tb(newOwner, "100"))),
+  );
+  assert.equal(changed.tokenBalanceChanges.length, 1);
+  assert.equal(changed.tokenBalanceChanges[0].preOwner, oldOwner);
+  assert.equal(changed.tokenBalanceChanges[0].postOwner, newOwner);
+  assert.equal(changed.tokenBalanceChanges[0].owner, newOwner);
+  // Same owner and amount remains a zero change.
+  const unchanged = summarizeTransaction(
+    "sig",
+    fakeTx(meta(tb(oldOwner, "100"), tb(oldOwner, "100"))),
+  );
+  assert.equal(unchanged.tokenBalanceChanges.length, 0);
+});
+
+test("CLI parser: unknown options, --rpc swallowing, --, help offender", () => {
+  // An unknown option's attached value is never echoed.
+  const unknown = runCli("tx", "1".repeat(64), "--api-key=SECRETVALUE123");
+  assert.equal(unknown.status, 1);
+  assert.ok(!unknown.stderr.includes("SECRETVALUE123"));
+  assert.match(unknown.stderr, /unknown option "--api-key"/);
+
+  // --rpc must not swallow the next option as its URL.
+  const swallowed = runCli("tx", "1".repeat(64), "--rpc", "--json");
+  assert.equal(swallowed.status, 1);
+  assert.match(JSON.parse(swallowed.stderr).error, /--rpc requires a URL/);
+
+  // `--` ends option parsing: --json after it is a positional.
+  const dashed = runCli("--", "tx", "--json");
+  assert.equal(dashed.status, 1);
+  assert.match(dashed.stderr, /not valid base58/);
+  const dashedHelp = runCli("tx", "--", "--help");
+  assert.equal(dashedHelp.status, 1);
+  assert.match(dashedHelp.stderr, /not valid base58/);
+
+  // Short options with attached values and long extra arguments are
+  // not echoed either.
+  const short = runCli("tx", "abc", "-xSECRETVALUE123");
+  assert.equal(short.status, 1);
+  assert.ok(!short.stderr.includes("SECRETVALUE123"));
+  const longExtra = runCli("tx", "abc", "SECRETVALUE123456789");
+  assert.equal(longExtra.status, 1);
+  assert.ok(!longExtra.stderr.includes("SECRETVALUE123456789"));
+
+  // `tx abc extra --help` blames the extra argument, not the target.
+  const helpExtra = runCli("tx", "abc", "extra", "--help");
+  assert.equal(helpExtra.status, 1);
+  assert.match(helpExtra.stderr, /unexpected argument "extra" alongside --help/);
+});
+
+test("package main is the library entry, importing it does not run the CLI", async () => {
+  const { readFileSync } = await import("node:fs");
+  const pkg = JSON.parse(
+    readFileSync(new URL("../package.json", import.meta.url), "utf8"),
+  );
+  assert.equal(pkg.main, "dist/index.js");
+  assert.equal(pkg.bin["solana-tx-inspector"], "dist/cli.js");
+  const entry = fileURLToPath(new URL("../dist/index.js", import.meta.url));
+  const result = spawnSync(
+    process.execPath,
+    [
+      "-e",
+      `const m = require(${JSON.stringify(entry)});` +
+        `if (typeof m.summarizeTransaction !== "function") process.exit(2);` +
+        `if (typeof m.redactRpcUrlInText !== "function") process.exit(3);`,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "");
+  assert.equal(result.stderr, "");
+});
+
+test("CLI prints a token owner change as old -> new (stub)", async () => {
+  const mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+  const oldOwner = "11111111111111111111111111111111";
+  const newOwner = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+  const tb = (owner) => ({
+    accountIndex: 0,
+    mint,
+    owner,
+    uiTokenAmount: { amount: "100", decimals: 6, uiAmount: 0.0001, uiAmountString: "0.0001" },
+  });
+  const stub = await startRpcStub(() =>
+    txResultWithEcho({
+      logMessages: [],
+      preTokenBalances: [tb(oldOwner)],
+      postTokenBalances: [tb(newOwner)],
+    }),
+  );
+  try {
+    const result = await runCliAsync(
+      "tx",
+      "1".repeat(64),
+      "--rpc",
+      `http://127.0.0.1:${stub.port}/`,
+    );
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(result.stdout.includes(`owner: ${oldOwner} -> ${newOwner}`));
   } finally {
     await stub.close();
   }

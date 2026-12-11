@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 import {
+  createRpcRedactor,
   formatDelta,
   formatLamports,
   redactRpcUrl,
   redactRpcUrlInText,
+  sanitizeTerminalText,
   truncateLogs,
   validateAddress,
   validateSignature,
@@ -43,6 +45,8 @@ Options (may appear before or after the command):
                        Program logs are not truncated in JSON output.
                        --help always prints plain text, even with --json.
   -h, --help           Show this help.
+  --                   Treat everything after this as positional
+                       arguments, even if it starts with "-".
 
 Exit codes:
   0  Inspection succeeded — including a transaction whose own status is
@@ -67,14 +71,33 @@ interface Options {
 }
 
 function fail(message: string, json = false): never {
-  if (json) console.error(JSON.stringify({ error: message }));
-  else console.error(`Error: ${message}`);
+  // Error text can carry RPC-echoed material; never let it inject
+  // terminal escape sequences or forge extra lines, in either mode.
+  const clean = sanitizeTerminalText(message);
+  if (json) console.error(JSON.stringify({ error: clean }));
+  else console.error(`Error: ${clean}`);
   process.exit(1);
 }
 
+/**
+ * Display a user-supplied argument in an error message. Short simple
+ * tokens (a mistyped command or flag) are echoed so the user can see
+ * the mistake; anything long or structured might be a credential
+ * pasted in the wrong place and is never echoed back.
+ */
+function displayArg(arg: string): string {
+  return /^[A-Za-z0-9][A-Za-z0-9_-]{0,15}$/.test(arg)
+    ? arg
+    : "<not echoed>";
+}
+
 function parseArgs(argv: string[]): Options {
-  // Errors are reported as JSON when --json appears anywhere in the call.
-  const jsonRequested = argv.includes("--json");
+  // Errors are reported as JSON when --json appears as an option
+  // (a "--json" after "--" is a positional argument, not the option).
+  const separator = argv.indexOf("--");
+  const jsonRequested = argv
+    .slice(0, separator === -1 ? argv.length : separator)
+    .includes("--json");
 
   if (argv.length === 0) {
     // No command is a usage error: help goes to stderr, exit code 1.
@@ -86,26 +109,39 @@ function parseArgs(argv: string[]): Options {
   let rpcUrl = DEFAULT_RPC_URL;
   let json = false;
   let help = false;
+  let endOfOptions = false;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === "--json") {
+    if (!endOfOptions && arg === "--") {
+      endOfOptions = true;
+    } else if (!endOfOptions && arg === "--json") {
       json = true;
-    } else if (arg === "-h" || arg === "--help") {
+    } else if (!endOfOptions && (arg === "-h" || arg === "--help")) {
       help = true;
-    } else if (arg === "--rpc") {
-      const value = argv[++i];
-      if (!value) {
+    } else if (!endOfOptions && arg === "--rpc") {
+      const value = argv[i + 1];
+      // Never swallow the next option as the URL (`--rpc --json` is a
+      // missing URL, not an endpoint named "--json").
+      if (!value || value.startsWith("-")) {
         fail("--rpc requires a URL, e.g. --rpc https://api.devnet.solana.com", jsonRequested);
       }
+      i++;
       rpcUrl = value;
-    } else if (arg.startsWith("--rpc=")) {
+    } else if (!endOfOptions && arg.startsWith("--rpc=")) {
       rpcUrl = arg.slice("--rpc=".length);
       if (!rpcUrl) {
         fail("--rpc requires a URL, e.g. --rpc=https://api.devnet.solana.com", jsonRequested);
       }
-    } else if (arg.startsWith("-")) {
-      fail(`unknown option "${arg}". Run with --help for usage.`, jsonRequested);
+    } else if (!endOfOptions && arg.startsWith("-") && arg !== "-") {
+      // Echo only a plain option name, never an attached value:
+      // `--api-key=<secret>` and `-x<secret>` must not print the
+      // secret back, and a long structured token is not echoed at all.
+      const name = arg.startsWith("--")
+        ? displayArg(arg.split("=", 1)[0].slice(2))
+        : displayArg(arg.slice(1, 2));
+      const shown = arg.startsWith("--") ? `--${name}` : `-${name}`;
+      fail(`unknown option "${shown}". Run with --help for usage.`, jsonRequested);
     } else {
       positionals.push(arg);
     }
@@ -121,19 +157,22 @@ function parseArgs(argv: string[]): Options {
       process.exit(0);
     }
     if (command !== "tx" && command !== "account") {
-      fail(`unknown command "${command}". Expected "tx" or "account". Run with --help for usage.`, jsonRequested);
+      fail(`unknown command "${displayArg(command)}". Expected "tx" or "account". Run with --help for usage.`, jsonRequested);
     }
-    fail(`unexpected argument "${target}" alongside --help. Run with --help for usage.`, jsonRequested);
+    // `tx <sig> extra --help`: the extra argument is the offender, not
+    // the signature. Only `tx <sig> --help` blames the target itself.
+    const offender = extra.length > 0 ? extra[0] : target;
+    fail(`unexpected argument "${displayArg(offender)}" alongside --help. Run with --help for usage.`, jsonRequested);
   }
 
   if (command === undefined) {
     fail('missing command. Expected "tx" or "account". Run with --help for usage.', jsonRequested);
   }
   if (command !== "tx" && command !== "account") {
-    fail(`unknown command "${command}". Expected "tx" or "account". Run with --help for usage.`, jsonRequested);
+    fail(`unknown command "${displayArg(command)}". Expected "tx" or "account". Run with --help for usage.`, jsonRequested);
   }
   if (extra.length > 0) {
-    fail(`unexpected extra argument "${extra[0]}".`, jsonRequested);
+    fail(`unexpected extra argument "${displayArg(extra[0])}".`, jsonRequested);
   }
   if (!target) {
     fail(
@@ -159,7 +198,9 @@ function parseArgs(argv: string[]): Options {
 
 function printTx(summary: TxSummary): void {
   console.log(`Transaction: ${summary.signature}`);
-  console.log(`Status:      ${summary.status}${summary.error ? ` — ${JSON.stringify(summary.error)}` : ""}`);
+  console.log(
+    `Status:      ${summary.status}${summary.error ? ` — ${sanitizeTerminalText(JSON.stringify(summary.error))}` : ""}`,
+  );
   console.log(`Slot:        ${summary.slot.toLocaleString("en-US")}`);
   console.log(`Block time:  ${summary.blockTimeUtc}`);
   console.log(
@@ -195,7 +236,15 @@ function printTx(summary: TxSummary): void {
       console.log(
         `    ${change.preUiAmount ?? "—"} -> ${change.postUiAmount ?? "—"} (raw ${change.preAmount ?? "—"} -> ${change.postAmount ?? "—"}, ${change.decimals} decimals)`,
       );
-      if (change.owner) console.log(`    owner: ${change.owner}`);
+      if (
+        change.preOwner &&
+        change.postOwner &&
+        change.preOwner !== change.postOwner
+      ) {
+        console.log(`    owner: ${change.preOwner} -> ${change.postOwner}`);
+      } else if (change.owner) {
+        console.log(`    owner: ${change.owner}`);
+      }
     }
   }
 
@@ -210,7 +259,7 @@ function printTx(summary: TxSummary): void {
     if (omitted > 0 && i === headCount) {
       console.log(`  ... (${omitted} log lines omitted) ...`);
     }
-    console.log(`  ${line}`);
+    console.log(`  ${sanitizeTerminalText(line)}`);
   });
 }
 
@@ -227,6 +276,36 @@ function printAccount(summary: AccountSummary): void {
   console.log(
     `Rent epoch:  ${summary.rentEpoch === null ? "unavailable" : summary.rentEpoch}${summary.rentEpoch === "18446744073709551615" ? " (rent-exempt)" : ""}`,
   );
+}
+
+/**
+ * Scrub the free-text parts of a successful summary with the same
+ * sweeper used for errors: program logs and the meta.err object are
+ * RPC/program-controlled text and can echo the endpoint's API key (or
+ * carry terminal escape sequences) just as an error message can.
+ * Validated fields (signatures, account keys, mints, amounts) are
+ * left untouched. Applied before both text and --json printing, so
+ * the JSON stays valid and credential-free.
+ */
+function scrubTxSummary(summary: TxSummary, rpcUrl: string): TxSummary {
+  const redact = createRpcRedactor(rpcUrl);
+  const scrubText = (text: string) => sanitizeTerminalText(redact(text));
+  const scrubValue = (value: unknown): unknown => {
+    if (typeof value === "string") return scrubText(value);
+    if (Array.isArray(value)) return value.map(scrubValue);
+    if (value !== null && typeof value === "object") {
+      const entries = Object.entries(value).map(
+        ([key, entry]) => [scrubText(key), scrubValue(entry)] as const,
+      );
+      return Object.fromEntries(entries);
+    }
+    return value;
+  };
+  return {
+    ...summary,
+    error: scrubValue(summary.error),
+    logMessages: summary.logMessages.map(scrubText),
+  };
 }
 
 async function main(): Promise<void> {
@@ -248,8 +327,9 @@ async function main(): Promise<void> {
           options.json,
         );
       }
-      if (options.json) console.log(JSON.stringify(summary, null, 2));
-      else printTx(summary);
+      const scrubbed = scrubTxSummary(summary, options.rpcUrl);
+      if (options.json) console.log(JSON.stringify(scrubbed, null, 2));
+      else printTx(scrubbed);
       // A "failed"/"unknown" transaction status is a successful
       // inspection: exit code stays 0.
     } else {
@@ -277,6 +357,7 @@ async function main(): Promise<void> {
 }
 
 main().catch((error: unknown) => {
-  console.error(`Error: ${error instanceof Error ? error.message : String(error)}`);
+  const message = error instanceof Error ? error.message : String(error);
+  console.error(`Error: ${sanitizeTerminalText(message)}`);
   process.exit(1);
 });
