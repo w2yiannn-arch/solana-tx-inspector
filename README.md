@@ -46,7 +46,8 @@ public mainnet RPC endpoint.
   the CLI, and no automatic retry on HTTP 429 — a rate-limited endpoint
   fails once, promptly. Error messages redact the RPC URL to its scheme
   and host, and credential components (userinfo and its base64 Basic-auth
-  form, the last path segment, matrix-parameter and query values) are
+  form, the last path segment, matrix-parameter and query/fragment names
+  and values, including a bare query token with no `=`) are
   scrubbed as substrings from embedded error text too — in raw
   percent-encoded, decoded, and re-encoded forms — so a provider API
   key echoed bare by an RPC error is redacted as well. Redaction covers
@@ -56,7 +57,9 @@ public mainnet RPC endpoint.
   mislabeled as request failures: non-JSON bodies, schema mismatches,
   and out-of-range numeric fields (float/negative lamports, fee,
   balances, rent epoch, decimals, account index), non-base58
-  mint/owner, and non-decimal `uiAmountString` all fail with a
+  mint/owner, non-decimal `uiAmountString`, duplicate token-balance
+  entries for one account, and decimals that change for the same mint
+  all fail with a
   `malformed RPC response` error. Token UI amounts are computed exactly
   from the raw amount and decimals, so a missing `uiAmountString` still
   displays the exact value.

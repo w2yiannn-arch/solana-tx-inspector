@@ -327,12 +327,25 @@ function validateTokenBalance(
 function tokenChanges(tx: ParsedTransactionWithMeta): TokenBalanceChange[] {
   const keys = tx.transaction.message.accountKeys;
   const byIndex = new Map<number, { pre?: TokenBalance; post?: TokenBalance }>();
-  for (const b of tx.meta?.preTokenBalances ?? []) {
-    byIndex.set(b.accountIndex, { ...byIndex.get(b.accountIndex), pre: b });
-  }
-  for (const b of tx.meta?.postTokenBalances ?? []) {
-    byIndex.set(b.accountIndex, { ...byIndex.get(b.accountIndex), post: b });
-  }
+  // Validate every entry as it arrives and reject a repeated
+  // accountIndex on the same side: keying straight into the map let a
+  // later entry silently overwrite an earlier one, so a malformed
+  // first entry (or a conflicting second one) vanished without error.
+  const collect = (balances: TokenBalance[], side: "pre" | "post") => {
+    const seen = new Set<number>();
+    for (const b of balances) {
+      validateTokenBalance(b, keys.length, side);
+      if (seen.has(b.accountIndex)) {
+        throw new MalformedRpcResponseError(
+          `${side}TokenBalances has duplicate entries for accountIndex ${b.accountIndex}`,
+        );
+      }
+      seen.add(b.accountIndex);
+      byIndex.set(b.accountIndex, { ...byIndex.get(b.accountIndex), [side]: b });
+    }
+  };
+  collect(tx.meta?.preTokenBalances ?? [], "pre");
+  collect(tx.meta?.postTokenBalances ?? [], "post");
 
   const changes: TokenBalanceChange[] = [];
   for (const [index, { pre, post }] of [...byIndex.entries()].sort(
@@ -340,8 +353,22 @@ function tokenChanges(tx: ParsedTransactionWithMeta): TokenBalanceChange[] {
   )) {
     const ref = post ?? pre;
     if (!ref) continue;
-    if (pre) validateTokenBalance(pre, keys.length, "pre");
-    if (post) validateTokenBalance(post, keys.length, "post");
+    // A mint's decimals are fixed at creation; pre/post disagreeing
+    // for the same mint is malformed data. Merging anyway would drop
+    // the change when the raw amounts match (the UI amounts differ)
+    // or mislabel the decimals when they do not.
+    if (
+      pre &&
+      post &&
+      pre.mint === post.mint &&
+      pre.uiTokenAmount.decimals !== post.uiTokenAmount.decimals
+    ) {
+      throw new MalformedRpcResponseError(
+        `token decimals for mint ${pre.mint} at accountIndex ${index} ` +
+          `changed from ${pre.uiTokenAmount.decimals} (pre) to ` +
+          `${post.uiTokenAmount.decimals} (post)`,
+      );
+    }
     const account = keys[index].pubkey.toBase58();
     const entry = (
       side: TokenBalance,

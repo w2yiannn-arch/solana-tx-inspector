@@ -812,3 +812,172 @@ test("malformed numeric/UI fields are rejected; missing uiAmountString computed 
   assert.equal(ok.lamports, 1_000);
   assert.equal(ok.rentEpoch, 42);
 });
+
+test("redaction scrubs bare query tokens and token parameter names", () => {
+  // Bare token, no "=" at all: the whole pair is the credential.
+  assert.equal(
+    redactRpcUrlInText(
+      "invalid api key SECRETKEY123",
+      "https://rpc.example.com/?SECRETKEY123",
+    ),
+    "invalid api key <redacted>",
+  );
+  // Token riding as the parameter name, with an empty or dummy value.
+  for (const url of [
+    "https://rpc.example.com/?SECRETKEY123=",
+    "https://rpc.example.com/?SECRETKEY123=dummyvalue",
+    "https://rpc.example.com/#SECRETKEY123",
+  ]) {
+    assert.equal(
+      redactRpcUrlInText("invalid api key SECRETKEY123", url),
+      "invalid api key <redacted>",
+      url,
+    );
+  }
+  // The >=4 threshold still applies: a short bare pair is not scrubbed.
+  assert.equal(
+    redactRpcUrlInText("flag abc is set", "https://rpc.example.com/?abc"),
+    "flag abc is set",
+  );
+});
+
+test("redaction scrubs re-encoded unreserved punctuation (- _ . ~)", () => {
+  const cases = [
+    ["abc-def123456", "abc%2Ddef123456"],
+    ["abc-def123456", "abc%2ddef123456"], // percent-hex case flipped
+    ["abc_def123456", "abc%5Fdef123456"],
+    ["abc.def123456", "abc%2Edef123456"],
+    ["abc~def123456", "abc%7Edef123456"],
+  ];
+  for (const [key, echoed] of cases) {
+    assert.equal(
+      redactRpcUrlInText(
+        `invalid api key ${echoed}`,
+        `https://rpc.example.com/?api-key=${key}`,
+      ),
+      "invalid api key <redacted>",
+      echoed,
+    );
+  }
+});
+
+test("duplicate token-balance entries on one side are malformed", () => {
+  const mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+  const owner = "11111111111111111111111111111111";
+  const tb = (amount, accountIndex = 0) => ({
+    accountIndex,
+    mint,
+    owner,
+    uiTokenAmount: { amount, decimals: 6, uiAmountString: "1" },
+  });
+  const meta = (overrides = {}) => ({
+    err: null,
+    fee: 5_000,
+    preBalances: [10_000, 0],
+    postBalances: [5_000, 0],
+    preTokenBalances: [],
+    postTokenBalances: [],
+    innerInstructions: [],
+    logMessages: [],
+    ...overrides,
+  });
+  const malformed = (fn, pattern) =>
+    assert.throws(
+      fn,
+      (error) =>
+        error instanceof MalformedRpcResponseError && pattern.test(error.message),
+    );
+
+  // A malformed first entry is validated, not overwritten by a valid
+  // second entry for the same accountIndex.
+  malformed(
+    () =>
+      summarizeTransaction(
+        "sig",
+        fakeTx(
+          meta({
+            preTokenBalances: [tb("abc"), tb("100")],
+            postTokenBalances: [tb("200")],
+          }),
+        ),
+      ),
+    /token amount "abc" is not a non-negative integer string/,
+  );
+  // Two valid entries for the same accountIndex on one side: duplicate.
+  malformed(
+    () =>
+      summarizeTransaction(
+        "sig",
+        fakeTx(
+          meta({
+            preTokenBalances: [tb("100"), tb("150")],
+            postTokenBalances: [tb("200")],
+          }),
+        ),
+      ),
+    /preTokenBalances has duplicate entries for accountIndex 0/,
+  );
+  malformed(
+    () =>
+      summarizeTransaction(
+        "sig",
+        fakeTx(
+          meta({
+            preTokenBalances: [tb("100")],
+            postTokenBalances: [tb("200"), tb("250")],
+          }),
+        ),
+      ),
+    /postTokenBalances has duplicate entries for accountIndex 0/,
+  );
+  // Same accountIndex across sides, and distinct indexes on one side,
+  // remain valid.
+  const ok = summarizeTransaction(
+    "sig",
+    fakeTx(
+      meta({
+        preTokenBalances: [tb("100", 0), tb("100", 1)],
+        postTokenBalances: [tb("200", 0), tb("300", 1)],
+      }),
+    ),
+  );
+  assert.equal(ok.tokenBalanceChanges.length, 2);
+});
+
+test("decimals changing for the same mint are malformed", () => {
+  const mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+  const owner = "11111111111111111111111111111111";
+  const tb = (amount, decimals) => ({
+    accountIndex: 0,
+    mint,
+    owner,
+    uiTokenAmount: { amount, decimals, uiAmountString: "1" },
+  });
+  const meta = (pre, post) => ({
+    err: null,
+    fee: 5_000,
+    preBalances: [10_000, 0],
+    postBalances: [5_000, 0],
+    preTokenBalances: [pre],
+    postTokenBalances: [post],
+    innerInstructions: [],
+    logMessages: [],
+  });
+  const malformed = (fn) =>
+    assert.throws(
+      fn,
+      (error) =>
+        error instanceof MalformedRpcResponseError &&
+        /token decimals for mint .* changed from 6 \(pre\) to 9 \(post\)/.test(
+          error.message,
+        ),
+    );
+  // Same raw amount: must not vanish as a zero change.
+  malformed(() =>
+    summarizeTransaction("sig", fakeTx(meta(tb("100", 6), tb("100", 9)))),
+  );
+  // Different raw amounts: must not merge under one decimals label.
+  malformed(() =>
+    summarizeTransaction("sig", fakeTx(meta(tb("100", 6), tb("200", 9)))),
+  );
+});

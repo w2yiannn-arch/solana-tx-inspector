@@ -157,16 +157,20 @@ export function redactRpcUrl(url: string): string {
  * Credential-bearing components of an RPC URL: userinfo username and
  * password (plus their base64 Basic-auth form), the last non-empty path
  * segment (where provider keys ride, e.g. `/v2/<key>`), any other
- * key-length path segment, matrix-parameter values (`;key=<secret>`),
- * query values, and the fragment. Components shorter than 4 characters
+ * key-length path segment, matrix-parameter names and values
+ * (`;key=<secret>`), query/fragment parameter names and values —
+ * including a bare token with no `=` at all (`?<secret>`) or a token
+ * riding as the parameter name (`?<secret>=`) — and the fragment
+ * itself. Components shorter than 4 characters
  * are skipped so scrubbing them cannot mangle ordinary words in an
  * error message; real provider keys are far longer.
  *
  * Each component is registered in every form an error might echo it:
  * the raw percent-encoded text as it appears in the URL, the decoded
  * text, and re-encodings of the decoded text (space as `+`, `%20`, or
- * literal; `+`/`/`/`=`/`&` literal or percent-encoded; percent-hex in
- * either case). `URLSearchParams` alone is not enough here: it decodes
+ * literal; `+`/`/`/`=`/`&` and the unreserved punctuation `-`/`_`/`.`/`~`
+ * literal or percent-encoded; percent-hex in either case).
+ * `URLSearchParams` alone is not enough here: it decodes
  * `abc%2Bdef` to `abc+def`, so the raw form an RPC echoes back would
  * never be registered.
  */
@@ -205,6 +209,12 @@ function credentialComponents(url: string): string[] {
       "@": ["@", "%40"],
       "?": ["?", "%3F"],
       "#": ["#", "%23"],
+      // Unreserved punctuation: encoders are not required to escape
+      // these, but some do, and an echo in that form must still match.
+      "-": ["-", "%2D"],
+      "_": ["_", "%5F"],
+      ".": [".", "%2E"],
+      "~": ["~", "%7E"],
     };
     // Expand character by character, so e.g. a space re-encoded as `+`
     // is not then mistaken for an original `+` and encoded again.
@@ -233,11 +243,19 @@ function credentialComponents(url: string): string[] {
     }
   };
   const addKeyValues = (text: string) => {
-    // `k=v&k2=v2` (query/fragment): register each raw value as written,
-    // not the searchParams-decoded form.
+    // `k=v&k2=v2` (query/fragment): register each raw name and value as
+    // written, not the searchParams-decoded form. The name matters
+    // because a key can ride there (`?<secret>=`), and a pair with no
+    // `=` at all is a bare token (`?<secret>`) — registering only
+    // values let both echo back unscrubbed.
     for (const pair of text.split(/[&;]/)) {
       const eq = pair.indexOf("=");
-      if (eq !== -1) add(pair.slice(eq + 1));
+      if (eq !== -1) {
+        add(pair.slice(0, eq));
+        add(pair.slice(eq + 1));
+      } else {
+        add(pair);
+      }
     }
   };
 
@@ -273,8 +291,10 @@ function credentialComponents(url: string): string[] {
       const [head, ...matrix] = segment.split(";");
       for (const param of matrix) {
         const eq = param.indexOf("=");
-        if (eq !== -1) add(param.slice(eq + 1));
-        else add(param);
+        if (eq !== -1) {
+          add(param.slice(0, eq));
+          add(param.slice(eq + 1));
+        } else add(param);
       }
       // Last segment always; earlier segments only when key-length, so
       // generic prefixes like "v2" or "solana" are not scrubbed.
