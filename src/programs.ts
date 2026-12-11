@@ -14,14 +14,19 @@ export const KNOWN_PROGRAMS: Readonly<Record<string, string>> = {
   Stake11111111111111111111111111111111111111: "Stake Program",
   Vote111111111111111111111111111111111111111: "Vote Program",
   Config1111111111111111111111111111111111111: "Config Program",
-  BPFLoader2111111111111111111111111111111111: "BPF Loader (Upgradeable)",
+  // BPFLoader2 is the legacy, non-upgradeable loader; only
+  // BPFLoaderUpgradeab1e supports upgrading deployed programs.
+  BPFLoader2111111111111111111111111111111111: "BPF Loader v2 (legacy)",
   BPFLoaderUpgradeab1e11111111111111111111111: "BPF Loader (Upgradeable)",
+  // Owner of the sysvar accounts (e.g. SysvarRent111..., SysvarC1ock111...),
+  // verified on mainnet; the sysvar accounts themselves are not programs.
+  Sysvar1111111111111111111111111111111111111: "Sysvar Program",
+  // Owner of the native programs (loaders, System, Stake, ...), verified
+  // on mainnet as the owner of both BPF loader accounts.
+  NativeLoader1111111111111111111111111111111: "Native Loader",
   AddressLookupTab1e1111111111111111111111111: "Address Lookup Table Program",
   Ed25519SigVerify111111111111111111111111111: "Ed25519 Signature Verification",
   KeccakSecp256k11111111111111111111111111111: "Secp256k1 Signature Verification",
-  SysvarRent111111111111111111111111111111111: "Sysvar: Rent",
-  SysvarC1ock11111111111111111111111111111111: "Sysvar: Clock",
-  Rent111111111111111111111111111111111111111: "Rent Program",
   JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4: "Jupiter Aggregator v6",
   whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc: "Orca Whirlpools",
   CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK: "Raydium CLMM",

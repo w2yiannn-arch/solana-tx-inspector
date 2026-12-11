@@ -69,7 +69,13 @@ export function validateAddress(address: string): string | null {
   return null;
 }
 
-/** Convert lamports to a SOL amount string without losing precision. */
+/**
+ * Convert lamports to a SOL amount string using integer arithmetic, so no
+ * floating-point artifacts appear (e.g. 0.000005, never 5.0000000001e-6).
+ * Exact for safe-integer inputs; a lamport value beyond
+ * Number.MAX_SAFE_INTEGER (2^53 - 1) has already lost precision by the time
+ * it exists as a JavaScript number, and this conversion cannot recover it.
+ */
 export function lamportsToSol(lamports: number): string {
   const sign = lamports < 0 ? "-" : "";
   const abs = Math.abs(Math.trunc(lamports));
@@ -96,10 +102,63 @@ export function formatDelta(lamports: number): string {
   return `${sign}${abs.toLocaleString("en-US")} lamports (${sign}${lamportsToSol(abs)} SOL)`;
 }
 
-/** Format a Unix block time (seconds) as an ISO-8601 UTC string. */
+/**
+ * Format a Unix block time (seconds) as `YYYY-MM-DD HH:mm:ss UTC`.
+ * Fractional seconds, when present, are kept (trailing zeros trimmed)
+ * before the UTC suffix: `1970-01-01 00:00:01.5 UTC`.
+ */
 export function formatBlockTime(blockTime: number | null | undefined): string {
   if (blockTime === null || blockTime === undefined) return "unavailable";
-  return new Date(blockTime * 1000).toISOString().replace("T", " ").replace(".000Z", " UTC");
+  const iso = new Date(blockTime * 1000).toISOString(); // ...T...(.sss)Z
+  const [date, time] = iso.replace("Z", "").split("T");
+  const [clock, fraction = ""] = time.split(".");
+  const trimmed = fraction.replace(/0+$/, "");
+  return `${date} ${clock}${trimmed ? `.${trimmed}` : ""} UTC`;
+}
+
+/**
+ * Redact an RPC URL for display in errors: provider API keys commonly ride
+ * in the query string, the userinfo, or the path itself (e.g.
+ * `https://host/v2/<key>`), and none of those belong in terminal output,
+ * logs, or bug reports. Only scheme, host, and port are kept, so the
+ * endpoint stays identifiable without exposing any credential material.
+ * Unparseable values are reduced the same way (scheme + host when they can
+ * be recognized, otherwise just the first segment), so a malformed
+ * key-bearing value still cannot leak its path or query.
+ */
+export function redactRpcUrl(url: string): string {
+  try {
+    const parsed = new URL(url);
+    return `${parsed.protocol}//${parsed.host}/`;
+  } catch {
+    const schemeAndAuthority = url.match(/^([a-z][a-z0-9+.-]*):\/\/([^/?#]+)/i);
+    if (schemeAndAuthority) {
+      // Drop any userinfo (everything up to the last "@") as well.
+      const host = schemeAndAuthority[2].split("@").pop();
+      return `${schemeAndAuthority[1]}://${host}/`;
+    }
+    return url.split(/[/?#]/, 1)[0];
+  }
+}
+
+/**
+ * Replace every occurrence of `url` (and of its path or query string on
+ * their own) inside `text` with the redacted form. RPC/fetch error
+ * messages sometimes embed the full endpoint URL, API key included.
+ */
+export function redactRpcUrlInText(text: string, url: string): string {
+  let result = text.split(url).join(redactRpcUrl(url));
+  try {
+    const parsed = new URL(url);
+    if (parsed.pathname.length > 1) {
+      result = result.split(parsed.pathname).join("/");
+    }
+    if (parsed.search.length > 1) result = result.split(parsed.search).join("");
+  } catch {
+    // url itself was unparseable; the exact-match replacement above is
+    // the best available and already strips its path and query.
+  }
+  return result;
 }
 
 /**

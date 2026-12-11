@@ -1,7 +1,7 @@
 # solana-tx-inspector
 
-A TypeScript command-line tool to inspect and decode Solana transactions and
-accounts through any Solana JSON-RPC endpoint. It turns the raw RPC response
+A TypeScript command-line tool to inspect and summarize Solana transactions
+and accounts through any Solana JSON-RPC endpoint. It turns the raw RPC response
 into a readable summary: status, slot, block time, fee, compute units,
 programs called (with names for well-known programs), SOL and token balance
 changes, and program logs.
@@ -13,26 +13,39 @@ public mainnet RPC endpoint.
 ## Features
 
 - **`tx <signature>`** — summarize a transaction:
-  - status (`success` / `failed`, with the RPC error object when failed)
+  - status (`success` / `failed`, with the RPC error object when failed;
+    `unknown` when the RPC returns no transaction metadata, in which case
+    the fee is reported as unavailable rather than zero)
   - slot, block time (UTC), fee in lamports and SOL, compute units consumed
-  - programs called, split into outer instructions and inner (CPI) calls,
-    with human-readable names for well-known programs (System, SPL Token,
-    Token-2022, Associated Token Account, Compute Budget, Memo, Jupiter v6,
-    Orca Whirlpools, Raydium, and more)
-  - per-account SOL balance changes (pre / post / delta)
-  - per-account token balance changes (mint, owner, raw and UI amounts)
-  - program logs, neatly truncated in the middle when long
+  - programs called, split into outer instructions and inner (CPI) calls
+    and deduplicated per kind (each program appears at most once as outer
+    and once as inner, outer first), with human-readable names for
+    well-known programs (System, SPL Token, Token-2022, Associated Token
+    Account, Compute Budget, Memo, the BPF loaders, Jupiter v6, Orca
+    Whirlpools, Raydium, and more)
+  - per-account SOL balance changes (pre / post / delta; unchanged
+    accounts are omitted)
+  - per-account token balance changes (mint, owner, raw amounts, and exact
+    UI amounts as decimal strings — never floats, so 1 raw unit at 9
+    decimals prints as `0.000000001`; zero changes are omitted)
+  - program logs, neatly truncated in the middle when long (never truncated
+    in `--json` output)
   - supports legacy, v0, and v1 transactions
 - **`account <address>`** — show an account's owner program, balance in
   lamports and SOL, executable flag, data length, and rent epoch
   (the u64::MAX rent-exempt sentinel is reported exactly).
 - **`--json`** output for scripting, **`--rpc <url>`** to target any cluster
   or provider, and friendly validation errors with non-zero exit codes for
-  malformed signatures/addresses.
+  malformed signatures/addresses. Options may appear before or after the
+  command, and `--rpc=<url>` is accepted too.
+- **30-second timeout** on each RPC request, so a hung endpoint cannot hang
+  the CLI. Error messages never echo the full RPC URL — only its scheme and
+  host — so provider API keys (whether they ride in the query string, the
+  path, or the userinfo) cannot leak into terminal output or logs.
 
 ## Prerequisites
 
-- Node.js >= 18
+- Node.js >= 20.18.0
 - npm
 
 ## Install and build
@@ -68,11 +81,19 @@ After `npm link` (or a global install), the same commands are available as
 
 ### Options
 
-| Option        | Description                                                   |
-| ------------- | ------------------------------------------------------------- |
-| `--rpc <url>` | JSON-RPC endpoint (default: `https://api.mainnet-beta.solana.com`) |
-| `--json`      | Print machine-readable JSON instead of text                   |
-| `-h, --help`  | Show help                                                     |
+| Option          | Description                                                     |
+| --------------- | --------------------------------------------------------------- |
+| `--rpc <url>`   | JSON-RPC endpoint (default: `https://api.mainnet-beta.solana.com`) |
+| `--rpc=<url>`   | Same, in `--option=value` form                                  |
+| `--json`        | Print machine-readable JSON instead of text (program logs are not truncated; errors are a `{"error": "..."}` object on stderr) |
+| `-h, --help`    | Show help                                                       |
+
+Options may appear before or after the command (e.g.
+`solana-tx-inspector --json tx <signature>`).
+
+Exit codes: `0` when the inspection succeeded — including a transaction
+whose own status is `failed` or `unknown` — and `1` for usage errors, a
+transaction/account that was not found, or an RPC failure.
 
 ## Example: transaction
 
@@ -191,18 +212,21 @@ npm test
 
 This builds the project and runs the unit tests (`node:test`, no extra test
 framework) covering lamport/SOL formatting, base58 validation, log
-truncation, and known-program lookup.
+truncation, known-program lookup, RPC-URL redaction, `meta: null` handling,
+exact token UI amounts, the RPC timeout, and CLI argument parsing.
 
 ## Project structure
 
 ```text
 src/
   cli.ts       Argument parsing, help text, and human-readable printing
-  rpc.ts       RPC calls (@solana/web3.js) and transaction/account summaries
-  format.ts    Lamport/SOL formatting, base58 validation, log truncation
+  rpc.ts       RPC calls (@solana/web3.js, 30s timeout) and tx/account summaries
+  format.ts    Lamport/SOL formatting, base58 validation, log truncation,
+               RPC-URL redaction
   programs.ts  Well-known program ID -> name mapping
 test/
-  format.test.mjs  Unit tests for formatting and validation helpers
+  format.test.mjs     Unit tests for formatting and validation helpers
+  inspector.test.mjs  Redaction, summary, timeout, and CLI parser tests
 ```
 
 ## Notes
@@ -211,7 +235,9 @@ test/
   history; for heavy use or old transactions, pass a provider endpoint with
   `--rpc`.
 - Transactions are fetched with `maxSupportedTransactionVersion: 1`, so v1
-  transactions (now live on mainnet) decode instead of erroring.
+  transactions (now live on mainnet) are summarized instead of erroring.
+  This requires `@solana/web3.js` ^1.99.0 or later in the 1.x line, which is
+  the floor declared in `package.json`.
 
 ## License
 

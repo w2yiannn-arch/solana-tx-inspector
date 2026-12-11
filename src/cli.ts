@@ -1,5 +1,13 @@
 #!/usr/bin/env node
-import { formatDelta, formatLamports, truncateLogs, validateAddress, validateSignature } from "./format";
+import {
+  formatDelta,
+  formatLamports,
+  redactRpcUrl,
+  redactRpcUrlInText,
+  truncateLogs,
+  validateAddress,
+  validateSignature,
+} from "./format";
 import { describeProgram } from "./programs";
 import {
   DEFAULT_RPC_URL,
@@ -19,19 +27,29 @@ Usage:
 
 Commands:
   tx <signature>       Summarize a transaction: status, slot, block time,
-                       fee, compute units, programs called, SOL and token
+                       fee, compute units, programs called (unique per
+                       outer/inner kind, outer first), SOL and token
                        balance changes, and program logs.
   account <address>    Show an account's owner, balance, executable flag,
                        data length, and rent epoch.
 
-Options:
+Options (may appear before or after the command):
   --rpc <url>          JSON-RPC endpoint (default: ${DEFAULT_RPC_URL})
+  --rpc=<url>          Same, in --option=value form.
   --json               Print machine-readable JSON instead of text.
+                       Program logs are not truncated in JSON output.
   -h, --help           Show this help.
+
+Exit codes:
+  0  Inspection succeeded — including a transaction whose own status is
+     "failed" (the summary was produced; the transaction failed on-chain).
+  1  Usage error, transaction/account not found, or RPC failure.
+     Errors go to stderr; with --json they are a {"error": "..."} object.
 
 Examples:
   solana-tx-inspector tx <signature>
   solana-tx-inspector account <address> --json
+  solana-tx-inspector --json tx <signature>
   solana-tx-inspector tx <signature> --rpc https://api.devnet.solana.com
 `;
 
@@ -42,58 +60,92 @@ interface Options {
   json: boolean;
 }
 
-function fail(message: string): never {
-  console.error(`Error: ${message}`);
+function fail(message: string, json = false): never {
+  if (json) console.error(JSON.stringify({ error: message }));
+  else console.error(`Error: ${message}`);
   process.exit(1);
 }
 
 function parseArgs(argv: string[]): Options {
-  if (argv.length === 0 || argv.includes("--help") || argv.includes("-h")) {
-    console.log(HELP);
-    process.exit(argv.length === 0 ? 1 : 0);
+  // Errors are reported as JSON when --json appears anywhere in the call.
+  const jsonRequested = argv.includes("--json");
+
+  if (argv.length === 0) {
+    // No command is a usage error: help goes to stderr, exit code 1.
+    console.error(HELP);
+    process.exit(1);
   }
 
-  const [command, ...rest] = argv;
-  if (command !== "tx" && command !== "account") {
-    fail(`unknown command "${command}". Expected "tx" or "account". Run with --help for usage.`);
-  }
-
-  let target: string | undefined;
+  const positionals: string[] = [];
   let rpcUrl = DEFAULT_RPC_URL;
   let json = false;
+  let help = false;
 
-  for (let i = 0; i < rest.length; i++) {
-    const arg = rest[i];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
     if (arg === "--json") {
       json = true;
+    } else if (arg === "-h" || arg === "--help") {
+      help = true;
     } else if (arg === "--rpc") {
-      const value = rest[++i];
-      if (!value) fail("--rpc requires a URL, e.g. --rpc https://api.devnet.solana.com");
+      const value = argv[++i];
+      if (!value) {
+        fail("--rpc requires a URL, e.g. --rpc https://api.devnet.solana.com", jsonRequested);
+      }
       rpcUrl = value;
     } else if (arg.startsWith("--rpc=")) {
       rpcUrl = arg.slice("--rpc=".length);
-      if (!rpcUrl) fail("--rpc requires a URL, e.g. --rpc=https://api.devnet.solana.com");
+      if (!rpcUrl) {
+        fail("--rpc requires a URL, e.g. --rpc=https://api.devnet.solana.com", jsonRequested);
+      }
     } else if (arg.startsWith("-")) {
-      fail(`unknown option "${arg}". Run with --help for usage.`);
-    } else if (target === undefined) {
-      target = arg;
+      fail(`unknown option "${arg}". Run with --help for usage.`, jsonRequested);
     } else {
-      fail(`unexpected extra argument "${arg}".`);
+      positionals.push(arg);
     }
   }
 
+  const [command, target, ...extra] = positionals;
+
+  if (help) {
+    // --help is only valid alone or after a real command; `bogus --help`
+    // is an unknown-command error, not a successful help print.
+    if (positionals.length === 0 || (positionals.length === 1 && (command === "tx" || command === "account"))) {
+      console.log(HELP);
+      process.exit(0);
+    }
+    if (command !== "tx" && command !== "account") {
+      fail(`unknown command "${command}". Expected "tx" or "account". Run with --help for usage.`, jsonRequested);
+    }
+    fail(`unexpected argument "${target}" alongside --help. Run with --help for usage.`, jsonRequested);
+  }
+
+  if (command === undefined) {
+    fail('missing command. Expected "tx" or "account". Run with --help for usage.', jsonRequested);
+  }
+  if (command !== "tx" && command !== "account") {
+    fail(`unknown command "${command}". Expected "tx" or "account". Run with --help for usage.`, jsonRequested);
+  }
+  if (extra.length > 0) {
+    fail(`unexpected extra argument "${extra[0]}".`, jsonRequested);
+  }
   if (!target) {
     fail(
       command === "tx"
         ? "missing transaction signature. Usage: solana-tx-inspector tx <signature>"
         : "missing account address. Usage: solana-tx-inspector account <address>",
+      jsonRequested,
     );
   }
 
+  let parsedRpc: URL;
   try {
-    new URL(rpcUrl);
+    parsedRpc = new URL(rpcUrl);
   } catch {
-    fail(`--rpc value "${rpcUrl}" is not a valid URL.`);
+    fail(`--rpc value "${redactRpcUrl(rpcUrl)}" is not a valid URL.`, jsonRequested);
+  }
+  if (parsedRpc.protocol !== "http:" && parsedRpc.protocol !== "https:") {
+    fail(`--rpc value "${redactRpcUrl(rpcUrl)}" must be an http(s) URL.`, jsonRequested);
   }
 
   return { command, target, rpcUrl, json };
@@ -104,7 +156,9 @@ function printTx(summary: TxSummary): void {
   console.log(`Status:      ${summary.status}${summary.error ? ` — ${JSON.stringify(summary.error)}` : ""}`);
   console.log(`Slot:        ${summary.slot.toLocaleString("en-US")}`);
   console.log(`Block time:  ${summary.blockTimeUtc}`);
-  console.log(`Fee:         ${formatLamports(summary.feeLamports)}`);
+  console.log(
+    `Fee:         ${summary.feeLamports === null ? "unavailable (no transaction metadata)" : formatLamports(summary.feeLamports)}`,
+  );
   console.log(
     `Compute:     ${summary.computeUnitsConsumed === null ? "unavailable" : `${summary.computeUnitsConsumed.toLocaleString("en-US")} units`}`,
   );
@@ -175,21 +229,23 @@ async function main(): Promise<void> {
     options.command === "tx"
       ? validateSignature(options.target)
       : validateAddress(options.target);
-  if (validationError) fail(validationError);
-
-  const connection = createConnection(options.rpcUrl);
+  if (validationError) fail(validationError, options.json);
 
   try {
+    const connection = createConnection(options.rpcUrl);
     if (options.command === "tx") {
       const summary = await fetchTransactionSummary(connection, options.target);
       if (!summary) {
         fail(
-          `transaction ${options.target} was not found via ${options.rpcUrl}. ` +
+          `transaction ${options.target} was not found via ${redactRpcUrl(options.rpcUrl)}. ` +
             "It may not exist, may be too old for this RPC's history, or may belong to a different cluster (check --rpc).",
+          options.json,
         );
       }
       if (options.json) console.log(JSON.stringify(summary, null, 2));
       else printTx(summary);
+      // A "failed"/"unknown" transaction status is a successful
+      // inspection: exit code stays 0.
     } else {
       const summary = await fetchAccountSummary(connection, options.target);
       if (options.json) console.log(JSON.stringify(summary, null, 2));
@@ -198,7 +254,10 @@ async function main(): Promise<void> {
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    fail(`RPC request to ${options.rpcUrl} failed: ${message}`);
+    fail(
+      `RPC request via ${redactRpcUrl(options.rpcUrl)} failed: ${redactRpcUrlInText(message, options.rpcUrl)}`,
+      options.json,
+    );
   }
 }
 

@@ -4,15 +4,15 @@
         "solana-tx-inspector": "dist/cli.js"
     },
     "dependencies": {
-        "@solana/web3.js": "^1.98.4"
+        "@solana/web3.js": "^1.99.0"
     },
-    "description": "A TypeScript CLI to inspect and decode Solana transactions and accounts via JSON-RPC.",
+    "description": "A TypeScript CLI to inspect and summarize Solana transactions and accounts via JSON-RPC.",
     "devDependencies": {
         "@types/node": "^22.20.8",
         "typescript": "^5.9.3"
     },
     "engines": {
-        "node": ">=18"
+        "node": ">=20.18.0"
     },
     "files": [
         "dist"
@@ -27,11 +27,17 @@
     "license": "MIT",
     "main": "dist/cli.js",
     "name": "solana-tx-inspector",
+    "repository": {
+        "type": "git",
+        "url": "git+https://github.com/w2yiannn-arch/solana-tx-inspector.git"
+    },
     "scripts": {
         "build": "tsc",
         "dev": "npm run build && node dist/cli.js",
+        "prepare": "npm run build",
+        "prepack": "npm run build",
         "start": "node dist/cli.js",
-        "test": "npm run build && node --test test/format.test.mjs"
+        "test": "npm run build && node --test test/format.test.mjs test/inspector.test.mjs"
     },
     "type": "commonjs",
     "version": "1.0.0"

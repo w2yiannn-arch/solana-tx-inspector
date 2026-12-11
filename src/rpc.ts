@@ -1,6 +1,7 @@
 import {
   Connection,
   PublicKey,
+  type FetchFn,
   type ParsedTransactionWithMeta,
   type TokenBalance,
 } from "@solana/web3.js";
@@ -32,20 +33,31 @@ export interface TokenBalanceChange {
   owner: string | null;
   preAmount: string | null;
   postAmount: string | null;
-  preUiAmount: number | null;
-  postUiAmount: number | null;
+  /**
+   * Exact UI amounts as decimal strings (the RPC `uiAmountString`), never
+   * the float `uiAmount`: 1 raw unit at 9 decimals is "0.000000001", not
+   * 1e-9, and large balances keep every digit.
+   */
+  preUiAmount: string | null;
+  postUiAmount: string | null;
   decimals: number;
 }
 
 export interface TxSummary {
   signature: string;
-  status: "success" | "failed";
+  /**
+   * "unknown" when the RPC returns no transaction metadata (`meta: null`),
+   * so success/failure and the fee cannot be determined — never reported
+   * as a successful, zero-fee transaction.
+   */
+  status: "success" | "failed" | "unknown";
   error: unknown;
   slot: number;
   blockTime: number | null;
   blockTimeUtc: string;
-  feeLamports: number;
-  feeSol: string;
+  /** Null when metadata is unavailable (status "unknown"). */
+  feeLamports: number | null;
+  feeSol: string | null;
   computeUnitsConsumed: number | null;
   programs: ProgramCall[];
   solBalanceChanges: SolBalanceChange[];
@@ -66,8 +78,43 @@ export interface AccountSummary {
   rentEpoch: number | string | null;
 }
 
+/** Hard cap on a single RPC HTTP request, so a hung endpoint cannot hang the CLI. */
+export const RPC_TIMEOUT_MS = 30_000;
+
+/**
+ * Global fetch with an AbortSignal.timeout deadline. On expiry the error
+ * says so plainly instead of surfacing a bare abort. Any caller-supplied
+ * signal is combined with the deadline, not replaced by it.
+ */
+export async function fetchWithTimeout(
+  input: string | URL | Request,
+  init?: RequestInit,
+  timeoutMs: number = RPC_TIMEOUT_MS,
+): Promise<Response> {
+  const deadline = AbortSignal.timeout(timeoutMs);
+  const signal = init?.signal
+    ? AbortSignal.any([init.signal, deadline])
+    : deadline;
+  try {
+    return await fetch(input, { ...init, signal });
+  } catch (error) {
+    if (deadline.aborted) {
+      throw new Error(
+        `RPC request timed out after ${timeoutMs / 1000}s ` +
+          "(endpoint did not respond; check --rpc or try another provider)",
+      );
+    }
+    throw error;
+  }
+}
+
 export function createConnection(rpcUrl: string): Connection {
-  return new Connection(rpcUrl, "confirmed");
+  return new Connection(rpcUrl, {
+    commitment: "confirmed",
+    // web3.js types `fetch` after node-fetch; the runtime global fetch
+    // accepts the same (url, init) JSON-RPC POSTs web3.js issues.
+    fetch: fetchWithTimeout as unknown as FetchFn,
+  });
 }
 
 function collectPrograms(tx: ParsedTransactionWithMeta): ProgramCall[] {
@@ -132,15 +179,17 @@ function tokenChanges(tx: ParsedTransactionWithMeta): TokenBalanceChange[] {
     if (!ref) continue;
     const preAmount = pre?.uiTokenAmount.amount ?? null;
     const postAmount = post?.uiTokenAmount.amount ?? null;
-    if (preAmount === postAmount) continue;
+    // Skip zero changes, as with SOL: equal amounts, and an account that
+    // appears/disappears holding exactly zero (missing side counts as 0).
+    if (BigInt(preAmount ?? "0") === BigInt(postAmount ?? "0")) continue;
     changes.push({
       account: keys[index]?.pubkey.toBase58() ?? `account #${index}`,
       mint: ref.mint,
       owner: ref.owner ?? null,
       preAmount,
       postAmount,
-      preUiAmount: pre?.uiTokenAmount.uiAmount ?? null,
-      postUiAmount: post?.uiTokenAmount.uiAmount ?? null,
+      preUiAmount: pre?.uiTokenAmount.uiAmountString ?? null,
+      postUiAmount: post?.uiTokenAmount.uiAmountString ?? null,
       decimals: ref.uiTokenAmount.decimals,
     });
   }
@@ -153,16 +202,16 @@ export function summarizeTransaction(
   tx: ParsedTransactionWithMeta,
 ): TxSummary {
   const meta = tx.meta;
-  const fee = meta?.fee ?? 0;
+  const fee = meta?.fee ?? null;
   return {
     signature,
-    status: meta?.err ? "failed" : "success",
+    status: !meta ? "unknown" : meta.err ? "failed" : "success",
     error: meta?.err ?? null,
     slot: tx.slot,
     blockTime: tx.blockTime ?? null,
     blockTimeUtc: formatBlockTime(tx.blockTime),
     feeLamports: fee,
-    feeSol: lamportsToSol(fee),
+    feeSol: fee === null ? null : lamportsToSol(fee),
     computeUnitsConsumed: meta?.computeUnitsConsumed ?? null,
     programs: collectPrograms(tx),
     solBalanceChanges: solChanges(tx),
