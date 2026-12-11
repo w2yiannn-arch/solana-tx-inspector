@@ -42,8 +42,10 @@ public mainnet RPC endpoint.
   or provider (including endpoints with userinfo,
   `https://user:pass@host`, which is sent as an `Authorization: Basic`
   header), and friendly validation errors with non-zero exit codes for
-  malformed signatures/addresses. Options may appear before or after the
-  command, and `--rpc=<url>` is accepted too.
+  malformed signatures/addresses (error messages never echo the
+  supplied signature, address, command, or option back, in case a
+  credential was pasted in the wrong place). Options may appear
+  before or after the command, and `--rpc=<url>` is accepted too.
 - **30-second timeout** on each RPC request, so a hung endpoint cannot hang
   the CLI, and no automatic retry on HTTP 429 — a rate-limited endpoint
   fails once, promptly. Error messages redact the RPC URL to its scheme
@@ -52,9 +54,16 @@ public mainnet RPC endpoint.
   components are scrubbed as substrings from embedded error text — and
   from successful output as well: program logs and the transaction
   error object pass through the same sweeper in both text and `--json`
-  modes, and terminal escape sequences (ANSI colors, OSC-8 hyperlinks)
-  and other control characters are stripped from them, so a program
-  cannot repaint your terminal or echo your provider key back at you.
+  modes, and terminal escape sequences (ANSI colors, OSC-8 hyperlinks),
+  control characters, and invisible/format characters (zero-width and
+  bidi controls, word joiner, soft hyphen, variation selectors, tag
+  characters, and the rest of Unicode's format/default-ignorable
+  sets) are stripped from them, so a program cannot repaint your
+  terminal or echo your provider key back at you. The scrubbing
+  pipeline is redact → sanitize → redact: stripping escapes or
+  invisible characters interleaved between a key's characters
+  reassembles the key, so redaction runs again on the sanitized text
+  and scrubs the reassembled secret.
   The sweeper registers, generically: userinfo (`user:pass`, `:pass`,
   `user:`, and each part), every path segment at the same threshold,
   matrix-parameter and query/fragment names and values (including a
@@ -64,28 +73,53 @@ public mainnet RPC endpoint.
   `?k=SECRET,OTHER`, `SECRET.json`, `prefix_SECRET`, ...). Each
   component is matched in raw, decoded, and re-encoded forms —
   percent-encoding with hex case free to mix per escape, double
-  percent-encoding, overlong UTF-8, `%uXXXX`, HTML entities, JSON
-  `\uXXXX` escapes, fullwidth and Unicode-normalization variants,
-  case-flipped letters, and `+`/space form-encoding swaps — and its
-  base64 forms (standard and URL-safe, padded and unpadded, including
-  percent-encoded, form-decoded, and MIME line-wrapped spellings) and
-  hex form are registered through the same pipeline. Redaction covers
-  components of at least 4 characters; it is a safety net for terminal
-  output and logs, not a substitute for keeping keys secret. Known
-  limits: components under 4 characters, label words arising as
-  sub-components (`json` in `SECRET.json` is vocabulary, not a
-  credential), host labels below the credential-like thresholds
-  (a short subdomain key cannot be told apart from a name),
-  triple-or-deeper re-encoding, and transformations that are not
-  encodings at all (reversal, ROT13, encryption, a secret split
-  across separate echoes) are not scrubbed.
+  percent-encoding, overlong UTF-8, `%uXXXX`, HTML entities (with or
+  without the trailing semicolon), JSON `\uXXXX` escapes, `\xXX`
+  and octal byte escapes, `\u{XXXX}` code-point escapes,
+  quoted-printable `=XX`, fullwidth forms, Unicode-normalization
+  variants (including compatibility forms whose NFKC normalization
+  is the secret itself — mathematical bold, circled, Kelvin sign,
+  long s — matched by searching an NFKC-normalized copy of the
+  text), case-flipped letters, and `+`/space form-encoding swaps —
+  and its encoded forms are registered through the same pipeline:
+  base64 (standard and URL-safe, padded and unpadded, of the UTF-8
+  and UTF-16LE/BE bytes, including percent-encoded, form-decoded,
+  and MIME line-wrapped spellings), hex (UTF-8 and UTF-16, with
+  optional space/colon/comma/dot/underscore/hyphen separators, as in
+  `53 45 43`), base32 and base32hex, and base58. Credential-like
+  host labels are recognized with hyphens/underscores in them
+  (`abcd1234-efgh5678.example.com`), not only as bare alphanumeric
+  labels. Very long components (several thousand characters) and
+  aggregate query strings are scrubbed in chunks, so pattern
+  construction cannot crash or dump a regex that encodes the key.
+  Redaction covers components of at least 4 characters; it is a
+  safety net for terminal output and logs, not a substitute for
+  keeping keys secret. Known limits: components under 4 characters,
+  label words arising as sub-components (`json` in `SECRET.json` is
+  vocabulary, not a credential), sub-components under 6 characters
+  after `-`/`_` and purely numeric sub-components under 6 digits
+  (the whole component still scrubs), host labels below the
+  credential-like thresholds (a short subdomain key cannot be told
+  apart from a name), triple-or-deeper re-encoding, encoding
+  families not listed above (base85/ascii85, uuencode, punycode,
+  CSS escapes, decimal/binary byte lists, Morse code), named HTML
+  entities beyond common punctuation (numeric entities are covered),
+  and transformations that are not encodings at all (reversal,
+  ROT13, encryption, a secret split across separate echoes) are not
+  scrubbed. Past a total pattern budget (pathological aggregate
+  URLs), later components fall back to literal-only matching: the
+  plain echo still scrubs, exotic re-encodings of those components
+  may not.
 - **Malformed RPC payloads are reported as such**, not printed or
   mislabeled as request failures: non-JSON bodies, schema mismatches,
   out-of-range numeric fields (float/negative lamports, fee, balances,
   rent epoch, decimals, account index, block time), magnitudes beyond
   `Number.MAX_SAFE_INTEGER` that JSON numbers cannot represent exactly
   (a slot/fee/balance of 2^64 is rejected, not printed inexactly; the
-  u64::MAX rent-epoch sentinel is the one recognized exception),
+  u64::MAX rent-epoch sentinel is the one recognized exception, and
+  any other rent epoch beyond `MAX_SAFE_INTEGER` is rejected rather
+  than printed inexactly), an empty account-keys list, a block time
+  beyond year 9999,
   non-base58 mint/owner, non-decimal `uiAmountString`, token amounts
   above u64::MAX, duplicate token-balance entries for one account,
   token balances pointing outside the transaction's account keys,
@@ -93,8 +127,11 @@ public mainnet RPC endpoint.
   indexes outside the outer instructions, a response signature that
   does not match the requested one, and decimals that change for the
   same mint (across sides or account indexes) all fail with a
-  `malformed RPC response` error. A present-but-falsy `meta.err`
-  (`""`, `0`, `false`) is a failed transaction, never a success.
+  `malformed RPC response` error. A present-but-empty `meta.err`
+  (`""`) is a failed transaction, never a success; `meta.err` values
+  that are not a string, object, or null (`0`, `false`) do not match
+  the web3.js response schema and are rejected as a malformed RPC
+  response before summarizing.
   Token UI amounts are computed exactly from the raw amount and
   decimals, so a missing `uiAmountString` still displays the exact
   value.
@@ -275,8 +312,11 @@ This builds the project and runs the unit tests (`node:test`, no extra test
 framework) covering lamport/SOL formatting, base58 validation, log
 truncation, known-program lookup, RPC-URL redaction (bare credential
 components and sub-components echoed by RPC errors, re-encoded base64,
-credential-like host labels, exotic encodings), scrubbing of successful
-output (logs and `meta.err`, ANSI/OSC-8 stripping), `meta: null`
+credential-like host labels including hyphen/underscore forms, exotic
+encodings, NFKC compatibility variants, escape/format-interleaved
+secrets, very long components and aggregate query strings), scrubbing
+of successful output (logs and `meta.err`, ANSI/OSC-8 and
+invisible/format-character stripping), `meta: null`
 handling, exact token UI amounts, mint and owner changes, malformed RPC
 payloads, userinfo/Basic-auth endpoints, not-found behavior, the RPC
 timeout, CLI argument parsing, and the library entry point.

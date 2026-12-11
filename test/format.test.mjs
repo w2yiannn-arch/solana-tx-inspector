@@ -93,7 +93,7 @@ test("truncateLogs clamps nonsensical limits", () => {
   });
 });
 
-test("validateSignature/validateAddress bound length and truncate echoes", () => {
+test("validateSignature/validateAddress bound length and never echo input", () => {
   const huge = "1".repeat(60_000);
   const started = Date.now();
   const error = validateSignature(huge);
@@ -101,6 +101,8 @@ test("validateSignature/validateAddress bound length and truncate echoes", () =>
   assert.match(error, /too long/);
   assert.ok(error.length < 200, "error does not echo the whole input");
   assert.match(validateAddress("1".repeat(500)), /too long/);
-  // Control characters in the echoed value are neutralized.
+  // The supplied value is never echoed, control characters or not.
   assert.ok(!validateSignature("\u001b[31mred").includes("\u001b"));
+  assert.ok(!validateSignature("SECRETVALUE123!").includes("SECRETVALUE123"));
+  assert.ok(!validateAddress("SECRETVALUE123!").includes("SECRETVALUE123"));
 });

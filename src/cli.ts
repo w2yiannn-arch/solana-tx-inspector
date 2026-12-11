@@ -73,23 +73,24 @@ interface Options {
 function fail(message: string, json = false): never {
   // Error text can carry RPC-echoed material; never let it inject
   // terminal escape sequences or forge extra lines, in either mode.
-  const clean = sanitizeTerminalText(message);
+  // Length is capped too: an error that embeds a huge payload (or a
+  // regex source, which encodes the credential it was built from)
+  // must not dump kilobytes to stderr.
+  const sanitized = sanitizeTerminalText(message);
+  const clean =
+    sanitized.length > 2000
+      ? `${sanitized.slice(0, 2000)}… (truncated)`
+      : sanitized;
   if (json) console.error(JSON.stringify({ error: clean }));
   else console.error(`Error: ${clean}`);
   process.exit(1);
 }
 
-/**
- * Display a user-supplied argument in an error message. Short simple
- * tokens (a mistyped command or flag) are echoed so the user can see
- * the mistake; anything long or structured might be a credential
- * pasted in the wrong place and is never echoed back.
- */
-function displayArg(arg: string): string {
-  return /^[A-Za-z0-9][A-Za-z0-9_-]{0,15}$/.test(arg)
-    ? arg
-    : "<not echoed>";
-}
+// User-supplied arguments are never echoed in error messages: a
+// mistyped command, option, or extra argument may be a credential
+// pasted in the wrong place, and even a short token can be one.
+// The user can see what they typed; the CLI does not repeat it into
+// terminal scrollback, logs, or bug reports.
 
 function parseArgs(argv: string[]): Options {
   // Errors are reported as JSON when --json appears as an option
@@ -134,14 +135,9 @@ function parseArgs(argv: string[]): Options {
         fail("--rpc requires a URL, e.g. --rpc=https://api.devnet.solana.com", jsonRequested);
       }
     } else if (!endOfOptions && arg.startsWith("-") && arg !== "-") {
-      // Echo only a plain option name, never an attached value:
-      // `--api-key=<secret>` and `-x<secret>` must not print the
-      // secret back, and a long structured token is not echoed at all.
-      const name = arg.startsWith("--")
-        ? displayArg(arg.split("=", 1)[0].slice(2))
-        : displayArg(arg.slice(1, 2));
-      const shown = arg.startsWith("--") ? `--${name}` : `-${name}`;
-      fail(`unknown option "${shown}". Run with --help for usage.`, jsonRequested);
+      // Never echo the option token: `--api-key=<secret>`, `-x<secret>`,
+      // and even a bare short flag may carry credential material.
+      fail("unknown option. Run with --help for usage.", jsonRequested);
     } else {
       positionals.push(arg);
     }
@@ -157,22 +153,19 @@ function parseArgs(argv: string[]): Options {
       process.exit(0);
     }
     if (command !== "tx" && command !== "account") {
-      fail(`unknown command "${displayArg(command)}". Expected "tx" or "account". Run with --help for usage.`, jsonRequested);
+      fail('unknown command. Expected "tx" or "account". Run with --help for usage.', jsonRequested);
     }
-    // `tx <sig> extra --help`: the extra argument is the offender, not
-    // the signature. Only `tx <sig> --help` blames the target itself.
-    const offender = extra.length > 0 ? extra[0] : target;
-    fail(`unexpected argument "${displayArg(offender)}" alongside --help. Run with --help for usage.`, jsonRequested);
+    fail("unexpected argument alongside --help. Run with --help for usage.", jsonRequested);
   }
 
   if (command === undefined) {
     fail('missing command. Expected "tx" or "account". Run with --help for usage.', jsonRequested);
   }
   if (command !== "tx" && command !== "account") {
-    fail(`unknown command "${displayArg(command)}". Expected "tx" or "account". Run with --help for usage.`, jsonRequested);
+    fail('unknown command. Expected "tx" or "account". Run with --help for usage.', jsonRequested);
   }
   if (extra.length > 0) {
-    fail(`unexpected extra argument "${displayArg(extra[0])}".`, jsonRequested);
+    fail("unexpected extra argument.", jsonRequested);
   }
   if (!target) {
     fail(
@@ -289,7 +282,11 @@ function printAccount(summary: AccountSummary): void {
  */
 function scrubTxSummary(summary: TxSummary, rpcUrl: string): TxSummary {
   const redact = createRpcRedactor(rpcUrl);
-  const scrubText = (text: string) => sanitizeTerminalText(redact(text));
+  // The redactor's pipeline is redact → sanitize → redact (see
+  // format.ts): sanitizing again afterwards would add nothing, and
+  // the second redaction inside is what scrubs secrets that
+  // sanitizing reassembled from escape-interleaved characters.
+  const scrubText = (text: string) => redact(text);
   const scrubValue = (value: unknown): unknown => {
     if (typeof value === "string") return scrubText(value);
     if (Array.isArray(value)) return value.map(scrubValue);
@@ -357,7 +354,27 @@ async function main(): Promise<void> {
 }
 
 main().catch((error: unknown) => {
+  // Last-resort handler for failures outside main's own try/catch
+  // (argument parsing, redactor construction, printing). The message
+  // is scrubbed with the RPC URL's redactor — recovered best-effort
+  // from argv, since options may not have parsed — and capped, so an
+  // unexpected error can never dump credential material or a regex
+  // source that encodes it. The stack is never printed.
   const message = error instanceof Error ? error.message : String(error);
-  console.error(`Error: ${sanitizeTerminalText(message)}`);
+  const argv = process.argv.slice(2);
+  let rpcUrl = "";
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--rpc" && argv[i + 1]) rpcUrl = argv[i + 1];
+    else if (argv[i].startsWith("--rpc=")) rpcUrl = argv[i].slice(6);
+  }
+  let scrubbed: string;
+  try {
+    scrubbed = redactRpcUrlInText(message, rpcUrl);
+  } catch {
+    scrubbed = "unexpected internal error";
+  }
+  const clean =
+    scrubbed.length > 2000 ? `${scrubbed.slice(0, 2000)}… (truncated)` : scrubbed;
+  console.error(`Error: ${clean}`);
   process.exit(1);
 });

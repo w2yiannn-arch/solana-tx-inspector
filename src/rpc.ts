@@ -552,10 +552,23 @@ export function summarizeTransaction(
         `does not match the requested signature "${truncateForDisplay(signature)}"`,
     );
   }
+  // A transaction always has at least the fee payer in its account
+  // keys; an empty (or missing) list is malformed data, not a
+  // transaction with no accounts to summarize. (Balances parallel to
+  // an empty key list used to slip through as a successful summary.)
+  const accountKeys = tx.transaction.message.accountKeys;
+  if (!Array.isArray(accountKeys) || accountKeys.length === 0) {
+    throw new MalformedRpcResponseError(
+      "response transaction has no account keys",
+    );
+  }
   // Block time is whole Unix seconds; a negative or fractional value
-  // is malformed data, not a date to render.
+  // is malformed data, not a date to render. The ceiling is the last
+  // second of year 9999: beyond it the UTC rendering would leave the
+  // documented YYYY-MM-DD shape (+010000-01-01...), and a block time
+  // millennia out is malformed data, not a date to print.
   if (tx.blockTime !== undefined && tx.blockTime !== null) {
-    assertNonNegativeInteger(tx.blockTime, "blockTime");
+    assertNonNegativeInteger(tx.blockTime, "blockTime", 253_402_300_799);
   }
   if (
     meta?.logMessages !== undefined &&
@@ -651,10 +664,13 @@ const U64_MAX = "18446744073709551615";
 /**
  * Normalize a rentEpoch for display. Rent-exempt accounts report
  * u64::MAX; as a JSON number that parses to exactly 2^64 (the nearest
- * double), and any true value within 1024 of 2^64 rounds to the same
- * double, so that range is reported as the exact sentinel string. Other
- * values beyond Number.MAX_SAFE_INTEGER are reported as decimal strings
- * of the number received — never dressed up as the sentinel.
+ * double), and that one value is reported as the exact sentinel
+ * string. Any other number beyond Number.MAX_SAFE_INTEGER has
+ * already lost precision when parsed (9007199254740993 arrives as
+ * ...992), so printing it — as a number or dressed up as a decimal
+ * string — would present an inexact value as exact; it is malformed
+ * data instead, like every other out-of-range numeric field. A
+ * bigint input is exact by construction and is reported exactly.
  */
 export function formatRentEpoch(
   rentEpoch: number | bigint | null | undefined,
@@ -667,9 +683,13 @@ export function formatRentEpoch(
       : Number(rentEpoch);
   }
   if (!Number.isFinite(rentEpoch)) return null;
-  if (rentEpoch >= 2 ** 64 - 1024) return U64_MAX;
+  if (rentEpoch === 2 ** 64) return U64_MAX;
   if (rentEpoch > Number.MAX_SAFE_INTEGER) {
-    return String(Math.trunc(rentEpoch));
+    throw new MalformedRpcResponseError(
+      `rentEpoch ${truncateForDisplay(String(rentEpoch))} exceeds ` +
+        "Number.MAX_SAFE_INTEGER and is not the u64::MAX rent-exempt " +
+        "sentinel; the exact value cannot be recovered from a JSON number",
+    );
   }
   return rentEpoch;
 }
@@ -698,6 +718,9 @@ export async function fetchAccountSummary(
   // rentEpoch is malformed data, not a balance to print.
   assertNonNegativeInteger(info.lamports, "lamports");
   if (info.rentEpoch !== undefined && info.rentEpoch !== null) {
+    // Ceiling 2^64 admits the parsed u64::MAX sentinel; formatRentEpoch
+    // below rejects every other value beyond MAX_SAFE_INTEGER as
+    // inexact rather than printing it.
     assertNonNegativeInteger(info.rentEpoch, "rentEpoch", 2 ** 64);
   }
   if (typeof info.executable !== "boolean") {

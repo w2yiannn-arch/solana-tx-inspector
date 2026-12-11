@@ -12,7 +12,7 @@ const BASE58_ALPHABET =
  * when it is long: an error message is not a place to dump input back.
  */
 export function truncateForDisplay(value: string, maxLength = 48): string {
-  const cleaned = value.replace(/[\u0000-\u001f\u007f-\u009f]/g, "�");
+  const cleaned = sanitizeTerminalText(value);
   if (cleaned.length <= maxLength) return cleaned;
   return `${cleaned.slice(0, maxLength)}… (${cleaned.length} characters)`;
 }
@@ -24,9 +24,24 @@ export function truncateForDisplay(value: string, maxLength = 48): string {
  * printing it. Program logs and error objects are attacker-influenced
  * (anyone can deploy a program that logs escape sequences), so they
  * must not be able to repaint the terminal, hide output, or turn text
- * into a clickable hyperlink. Tab is kept as a single space; newlines
- * inside a single log line are replaced so a log cannot forge extra
- * output lines.
+ * into a clickable hyperlink. Tab is kept as a single space.
+ *
+ * Invisible and format characters are removed outright, not replaced
+ * with a placeholder: every Unicode format character (`\p{Cf}` —
+ * zero-width and bidi controls, U+2060–U+2064, U+061C, U+180E,
+ * U+00AD soft hyphen, tag characters, interlinear annotations, ...),
+ * every default-ignorable code point (variation selectors, combining
+ * grapheme joiner, Hangul fillers, ...), line/paragraph separators,
+ * and the remaining C0/C1 controls. Removal (rather than substitution)
+ * matters for the redaction pipeline: text with escapes or invisible
+ * characters interleaved between the characters of a secret is
+ * reassembled by sanitizing, so the redactor must run *after*
+ * sanitizing to scrub the reassembled secret (see createRpcRedactor,
+ * which runs redact → sanitize → redact). Substituting a visible
+ * placeholder instead would leave the secret readable with separators.
+ * The cost is fidelity: ZWJ emoji sequences and soft hyphens lose
+ * their joiners in displayed logs, which is the right trade for
+ * attacker-influenced text.
  */
 export function sanitizeTerminalText(text: string): string {
   return text
@@ -37,10 +52,14 @@ export function sanitizeTerminalText(text: string): string {
     .replace(/\u009b[0-?]*[ -/]*[@-~]/g, "")
     .replace(/\u001b[@-Z\\-_]/g, "")
     .replace(/\u001b/g, "")
+    // Quoted-printable soft line breaks: removing the break (and its
+    // `=`) reassembles a QP-encoded secret for the redactor's second
+    // pass instead of stranding a stray `=` mid-secret.
+    .replace(/=\r?\n/g, "")
     .replace(/\t/g, " ")
     .replace(
-      /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g,
-      "�",
+      /[\u0000-\u001f\u007f-\u009f\p{Cf}\p{Default_Ignorable_Code_Point}\p{Zl}\p{Zp}\u2800\ufffc]/gu,
+      "",
     );
 }
 
@@ -79,19 +98,21 @@ export function decodeBase58(value: string): Uint8Array | null {
 /**
  * Validate a transaction signature: base58 that decodes to exactly 64 bytes.
  * Returns an error message, or null when valid. Length is bounded before
- * decoding (64 bytes encode to at most 88 base58 characters), and the
- * echoed value is truncated.
+ * decoding (64 bytes encode to at most 88 base58 characters). The
+ * supplied value is never echoed back: a mistyped argument may be a
+ * credential pasted in the wrong place, and the user can see what
+ * they typed without the CLI repeating it into logs.
  */
 export function validateSignature(signature: string): string | null {
   if (signature.length > 88) {
-    return `"${truncateForDisplay(signature, 12)}" is too long for a transaction signature (base58, typically 87-88 characters).`;
+    return "The supplied signature is too long for a transaction signature (base58, typically 87-88 characters).";
   }
   const decoded = decodeBase58(signature);
   if (!decoded) {
-    return `"${truncateForDisplay(signature, 12)}" is not valid base58. A transaction signature is a base58 string (typically 87-88 characters).`;
+    return "The supplied signature is not valid base58. A transaction signature is a base58 string (typically 87-88 characters).";
   }
   if (decoded.length !== 64) {
-    return `"${truncateForDisplay(signature, 12)}" decodes to ${decoded.length} bytes; a transaction signature must decode to 64 bytes.`;
+    return `The supplied signature decodes to ${decoded.length} bytes; a transaction signature must decode to 64 bytes.`;
   }
   return null;
 }
@@ -99,25 +120,25 @@ export function validateSignature(signature: string): string | null {
 /**
  * Validate an account address: base58 that decodes to a 32-byte public key.
  * Returns an error message, or null when valid. Length is bounded before
- * decoding (32 bytes encode to at most 44 base58 characters), and the
- * echoed value is truncated.
+ * decoding (32 bytes encode to at most 44 base58 characters). The
+ * supplied value is never echoed back (see validateSignature).
  */
 export function validateAddress(address: string): string | null {
   if (address.length > 44) {
-    return `"${truncateForDisplay(address, 12)}" is too long for an account address (base58 public key, typically 32-44 characters).`;
+    return "The supplied address is too long for an account address (base58 public key, typically 32-44 characters).";
   }
   const decoded = decodeBase58(address);
   if (!decoded) {
-    return `"${truncateForDisplay(address, 12)}" is not valid base58. An account address is a base58 public key (typically 32-44 characters).`;
+    return "The supplied address is not valid base58. An account address is a base58 public key (typically 32-44 characters).";
   }
   if (decoded.length !== 32) {
-    return `"${truncateForDisplay(address, 12)}" decodes to ${decoded.length} bytes; an account address must decode to 32 bytes.`;
+    return `The supplied address decodes to ${decoded.length} bytes; an account address must decode to 32 bytes.`;
   }
   try {
     // Extra guard: web3.js must accept it as a public key.
     new PublicKey(address);
   } catch {
-    return `"${truncateForDisplay(address, 12)}" is not a valid Solana public key.`;
+    return "The supplied address is not a valid Solana public key.";
   }
   return null;
 }
@@ -170,6 +191,11 @@ export function formatBlockTime(blockTime: number | null | undefined): string {
   const parsedDate = new Date(blockTime * 1000);
   if (Number.isNaN(parsedDate.getTime())) return "unavailable";
   const iso = parsedDate.toISOString(); // ...T...(.sss)Z
+  // Years outside 0000-9999 render in expanded ISO form (+010000-...),
+  // which would break the documented YYYY-MM-DD shape; report those
+  // as unavailable here (summarizeTransaction rejects them as
+  // malformed RPC data before formatting).
+  if (!/^\d{4}-/.test(iso)) return "unavailable";
   const [date, time] = iso.replace("Z", "").split("T");
   const [clock, fraction = ""] = time.split(".");
   const trimmed = fraction.replace(/0+$/, "");
@@ -197,12 +223,20 @@ function looksLikeCredentialHostLabel(label: string): boolean {
   ) {
     return true; // UUID subdomain: a project id, i.e. credential material
   }
-  const hasLetter = /[a-z]/.test(lower);
-  const hasDigit = /\d/.test(lower);
-  if (lower.length >= 12 && /^[a-z0-9]+$/.test(lower) && hasLetter && hasDigit) {
+  // Hyphens and underscores do not make a key a name:
+  // `abcd1234-efgh5678.example.com` and
+  // `key-abcdefgh12345678.example.com` are credential labels with a
+  // separator in them. Judge the label by its alphanumeric core, so
+  // the thresholds below apply with separators stripped
+  // (`mainnet-beta`, core 11 letters and no digit, stays a name).
+  if (!/^[a-z0-9]+(?:[-_][a-z0-9]+)*$/.test(lower)) return false;
+  const core = lower.replace(/[-_]/g, "");
+  const hasLetter = /[a-z]/.test(core);
+  const hasDigit = /\d/.test(core);
+  if (core.length >= 12 && hasLetter && hasDigit) {
     return true;
   }
-  if (lower.length >= 24 && /^[a-z0-9]+$/.test(lower) && hasLetter) {
+  if (core.length >= 24 && hasLetter) {
     return true;
   }
   return false;
@@ -255,7 +289,7 @@ export function redactRpcUrl(url: string): string {
       // resolve; it is far more likely a credential (`apikey://SECRET`).
       // Characters outside the hostname alphabet mean the same.
       if (
-        !/^[a-z0-9-]+(\.[a-z0-9-]+)+$/i.test(host) &&
+        !/^[a-z0-9_-]+(\.[a-z0-9_-]+)+$/i.test(host) &&
         host.toLowerCase() !== "localhost"
       ) {
         return `${schemeAndAuthority[1]}://<redacted>${portSuffix}/`;
@@ -269,7 +303,7 @@ export function redactRpcUrl(url: string): string {
     const hostPort = firstSegment.match(/^(.+?)(?::(\d+))?$/);
     if (
       hostPort &&
-      /^(localhost|[a-z0-9-]+(\.[a-z0-9-]+)+)$/i.test(hostPort[1])
+      /^(localhost|[a-z0-9_-]+(\.[a-z0-9_-]+)+)$/i.test(hostPort[1])
     ) {
       return (
         redactHostname(hostPort[1]) + (hostPort[2] ? `:${hostPort[2]}` : "")
@@ -306,14 +340,18 @@ export function redactRpcUrl(url: string): string {
  *    ordinary vocabulary; the whole component still is.
  *
  * 2. Encodings through the same pipeline. The base64 forms (standard
- *    and URL-safe alphabets, padded and unpadded) and the hex form of
- *    every credential component — raw and decoded spellings — are
- *    registered as components themselves, so they inherit everything
- *    below: a percent-encoded base64 password, a form-decoded base64
- *    (`+` turned into a space), or a MIME-wrapped base64 with newlines
+ *    and URL-safe alphabets, padded and unpadded, of the UTF-8 and the
+ *    UTF-16LE/BE bytes), the hex forms (UTF-8 and UTF-16, with optional
+ *    space/colon/comma/dot/underscore/hyphen separators between hex
+ *    digits, as in `53 45 43` or `53:45:43`), the base32 and
+ *    base32hex forms, and the base58 form of every credential
+ *    component — raw and decoded spellings — are registered as
+ *    components themselves, so they inherit everything below: a
+ *    percent-encoded base64 password, a form-decoded base64 (`+`
+ *    turned into a space), or a MIME-wrapped base64 with newlines
  *    every 76 characters is scrubbed just like the plain base64. This
  *    covers the `Authorization: Basic` form, username/password encoded
- *    separately, `:pass`, and a base64/hex key riding in the query or
+ *    separately, `:pass`, and an encoded key riding in the query or
  *    path.
  *
  * 3. Per-character echo forms. Each component becomes a regex built
@@ -322,21 +360,50 @@ export function redactRpcUrl(url: string): string {
  *    a case-flipped echo is caught), percent-encoded UTF-8 bytes
  *    (percent-hex case free per escape), double percent-encoded,
  *    overlong UTF-8 percent-encoding, the legacy `%uXXXX` form, HTML
- *    numeric entities and common named entities, JSON `\uXXXX` and
- *    short escapes, fullwidth forms, and NFD decomposition; whole
- *    NFC/NFD/NFKC/NFKD normalizations of the component are registered
- *    too. A literal `+` and a space match each other and `%20`/`%2B`,
+ *    numeric entities and common named entities (semicolon optional,
+ *    as HTML parsers accept), JSON `\uXXXX` and short escapes,
+ *    `\xXX` and octal byte escapes, `\u{XXXX}` code-point escapes,
+ *    quoted-printable `=XX`, fullwidth forms, and NFD decomposition;
+ *    whole NFC/NFD/NFKC/NFKD normalizations of the component are
+ *    registered too. A literal `+` and a space match each other and `%20`/`%2B`,
  *    because form encoding makes the two readings of a query value
  *    ambiguous and both must scrub. Building the pattern per character
  *    means a long secret's tail is covered however it is re-encoded;
  *    enumerating whole-string variants would need a cap, and everything
  *    past the cap would leak.
  *
+ * 4. Compatibility (NFKC) matching. A secret echoed in mathematical
+ *    bold, circled, superscript, Roman-numeral, Kelvin-sign, long-s,
+ *    or any other form whose NFKC normalization is the secret itself
+ *    cannot be caught by enumerating preimages per character (there
+ *    are thousands). Instead every registered component string is
+ *    also kept as a needle, and the redactor searches an
+ *    NFKC-normalized, case-folded copy of the text — with an index
+ *    map back to the original — for those needles, replacing the
+ *    original span.
+ *
+ * 5. Long components are chunked. A component of several thousand
+ *    characters becomes balanced chunks of at most 64 characters,
+ *    each its own pattern, so no single regex approaches the engine's
+ *    size limit (an unchunked pattern for a ~4,000-character key
+ *    throws SyntaxError, and the error text encodes the key). An
+ *    echoed long secret is scrubbed chunk by chunk. Pattern
+ *    construction never throws: a pattern the engine rejects falls
+ *    back to a literal chunk pattern, and a total pattern-source
+ *    budget falls back to literal-only chunk patterns for later
+ *    components rather than exhausting memory on an aggregate query
+ *    string with hundreds of long parameters.
+ *
  * Known limits (documented in the README): components under 4
- * characters, label-word sub-components, host labels below the
- * credential-like thresholds, triple-or-deeper re-encoding, and
- * transformations that are not encodings at all (reversal, ROT13,
- * encryption, a secret split across separate echoes).
+ * characters, label-word sub-components, sub-components under 6
+ * characters after `-`/`_`, purely numeric sub-components under 6
+ * digits, repeated-character sub-components under 8, host labels
+ * below the credential-like thresholds, triple-or-deeper
+ * re-encoding, encoding families not registered above (base85/
+ * ascii85, uuencode, punycode, CSS escapes, decimal/binary byte
+ * lists, Morse), named HTML entities beyond common punctuation,
+ * and transformations that are not encodings at all (reversal,
+ * ROT13, encryption, a secret split across separate echoes).
  */
 const MIN_CREDENTIAL_COMPONENT = 4;
 
@@ -470,10 +537,23 @@ function literalCharPattern(char: string): string {
 /**
  * Regex fragment matching one character in any echoed form: literal
  * (either case), percent-encoded, double percent-encoded, overlong
- * UTF-8, `%uXXXX`, HTML entity, JSON escape, fullwidth, NFD
- * decomposition, and the `+`/space form-encoding pair.
+ * UTF-8, `%uXXXX`, HTML entity (semicolon optional), JSON escape,
+ * `\xXX`/octal byte escapes, `\u{XXXX}`, quoted-printable `=XX`,
+ * fullwidth, NFD decomposition, and the `+`/space form-encoding
+ * pair. Cached per character: a long component repeats characters,
+ * and rebuilding the fragment for each occurrence is wasted work.
  */
+const decodedCharPatternCache = new Map<string, string>();
+
 function decodedCharPattern(char: string): string {
+  const cached = decodedCharPatternCache.get(char);
+  if (cached !== undefined) return cached;
+  const pattern = buildDecodedCharPattern(char);
+  decodedCharPatternCache.set(char, pattern);
+  return pattern;
+}
+
+function buildDecodedCharPattern(char: string): string {
   const alternatives: string[] = [];
   const code = char.codePointAt(0) ?? 0;
   const percentEncoded = percentEncodedPattern(char);
@@ -498,11 +578,13 @@ function decodedCharPattern(char: string): string {
       .join(""),
   );
   // HTML numeric entities (decimal and hex, leading zeros allowed)
-  // and the common named entity when one exists.
-  alternatives.push(`&#0*${code};`);
-  alternatives.push(`&#[xX]0*${hexStringPattern(code.toString(16))};`);
+  // and the common named entity when one exists. The semicolon is
+  // optional: HTML parsers accept `&#83` and `&#x53` without it, so
+  // an echo in that form must scrub too.
+  alternatives.push(`&#0*${code};?`);
+  alternatives.push(`&#[xX]0*${hexStringPattern(code.toString(16))};?`);
   const named = HTML_NAMED_ENTITIES[char];
-  if (named) alternatives.push(escapeRegExp(named));
+  if (named) alternatives.push(`${escapeRegExp(named.slice(0, -1))};?`);
   // JSON \uXXXX per UTF-16 code unit, plus short escapes.
   {
     const units: string[] = [];
@@ -515,6 +597,29 @@ function decodedCharPattern(char: string): string {
   }
   const shortEscape = JSON_SHORT_ESCAPES[char];
   if (shortEscape) alternatives.push(escapeRegExp(shortEscape));
+  // Byte escapes and quoted-printable, per UTF-8 byte: `\x53`,
+  // octal `\123`, and `=53` are how logs, MIME bodies, and string
+  // literals in other languages echo a character. Plus the ES6 /
+  // Python code-point escape `\u{53}` (leading zeros allowed).
+  if (code < 0xd800 || code > 0xdfff) {
+    const bytes = [...Buffer.from(char, "utf8")];
+    alternatives.push(
+      bytes
+        .map((byte) => `\\\\[xX]${hexStringPattern(byte.toString(16).padStart(2, "0"))}`)
+        .join(""),
+    );
+    alternatives.push(
+      bytes.map((byte) => `\\\\${byte.toString(8).padStart(3, "0")}`).join(""),
+    );
+    alternatives.push(
+      bytes
+        .map((byte) => `=${hexStringPattern(byte.toString(16).padStart(2, "0"))}`)
+        .join(""),
+    );
+    alternatives.push(
+      `\\\\[uU]\\{0*${hexStringPattern(code.toString(16))}\\}`,
+    );
+  }
   // NFD decomposition, each part literal or percent-encoded.
   const decomposed = char.normalize("NFD");
   if (decomposed !== char) {
@@ -545,16 +650,99 @@ function decodedCharPattern(char: string): string {
 
 /**
  * Regex source matching a whole component string character by
- * character. With `whitespaceBetween` (base64 forms), optional
- * whitespace may appear between characters, covering MIME line
- * wrapping at 76 characters and other re-wrapping.
+ * character. With `separator` (a regex fragment for characters that
+ * may optionally appear between component characters), re-wrapped
+ * and grouped spellings match too: whitespace for MIME-wrapped
+ * base64, space/colon/etc. for grouped hex (`53 45 43`, `53:45:43`),
+ * space/hyphen for grouped base32.
  */
 function componentPatternSource(
   value: string,
-  whitespaceBetween = false,
+  separator?: string,
 ): string {
   const parts = [...value].map(decodedCharPattern);
-  return whitespaceBetween ? parts.join("(?:\\s*)") : parts.join("");
+  return separator ? parts.join(`(?:${separator}*)`) : parts.join("");
+}
+
+/**
+ * Split a long component into balanced chunks of at most `maxChunk`
+ * code points. Balanced, so no chunk is a short tail (a 1-character
+ * pattern would mangle ordinary text); each chunk becomes its own
+ * pattern, keeping every regex far below the engine's size limit
+ * however long the component is.
+ */
+function chunkComponent(value: string, maxChunk = 64): string[] {
+  const chars = [...value];
+  if (chars.length <= maxChunk) return [value];
+  const chunkCount = Math.ceil(chars.length / maxChunk);
+  const chunkSize = Math.ceil(chars.length / chunkCount);
+  const chunks: string[] = [];
+  for (let i = 0; i < chars.length; i += chunkSize) {
+    chunks.push(chars.slice(i, i + chunkSize).join(""));
+  }
+  return chunks;
+}
+
+/** RFC 4648 base32 (or base32hex) encoding of raw bytes, padded. */
+function encodeBase32(bytes: Buffer, alphabet: string): string {
+  let bits = 0;
+  let value = 0;
+  let output = "";
+  for (const byte of bytes) {
+    value = (value << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      output += alphabet[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) output += alphabet[(value << (5 - bits)) & 31];
+  while (output.length % 8 !== 0) output += "=";
+  return output;
+}
+
+/** Base58 encoding of raw bytes (Bitcoin/Solana alphabet). */
+function encodeBase58(bytes: Buffer): string {
+  let leadingZeros = 0;
+  while (leadingZeros < bytes.length && bytes[leadingZeros] === 0) {
+    leadingZeros++;
+  }
+  // Base-x conversion on a digit array; quadratic in the byte length
+  // like decodeBase58, and components are chunked for patterns but
+  // encoded whole, so cap the work the same way.
+  if (bytes.length > 8192) return "";
+  const digits: number[] = [0];
+  for (let i = leadingZeros; i < bytes.length; i++) {
+    let carry = bytes[i];
+    for (let j = 0; j < digits.length; j++) {
+      carry += digits[j] * 256;
+      digits[j] = carry % 58;
+      carry = Math.floor(carry / 58);
+    }
+    while (carry > 0) {
+      digits.push(carry % 58);
+      carry = Math.floor(carry / 58);
+    }
+  }
+  const body =
+    digits.length === 1 && digits[0] === 0
+      ? ""
+      : digits
+          .reverse()
+          .map((digit) => BASE58_ALPHABET[digit])
+          .join("");
+  return "1".repeat(leadingZeros) + body;
+}
+
+/** UTF-16BE bytes of a string (Buffer only writes little-endian). */
+function utf16beBytes(value: string): Buffer {
+  const le = Buffer.from(value, "utf16le");
+  const be = Buffer.alloc(le.length);
+  for (let i = 0; i + 1 < le.length; i += 2) {
+    be[i] = le[i + 1];
+    be[i + 1] = le[i];
+  }
+  return be;
 }
 
 interface AddOptions {
@@ -562,19 +750,91 @@ interface AddOptions {
   subcomponent?: boolean;
   /** A non-final path segment: label words are skipped, as above. */
   genericSegment?: boolean;
-  /** 0 for URL components (register base64/hex), 1 for encoded forms. */
+  /** 0 for URL components (register encoded forms), 1 for encoded forms. */
   encodeDepth?: number;
-  /** Allow whitespace between characters (base64 MIME wrapping). */
-  whitespaceBetween?: boolean;
+  /** Regex fragment for characters allowed between component chars. */
+  separator?: string;
+  /**
+   * The whole query/fragment string: an aggregate of components that
+   * are each registered separately. A long aggregate is not itself
+   * registered (its pieces scrub an echoed aggregate piecewise, and
+   * the redactor replaces the exact search string), which keeps an
+   * aggregate query with hundreds of long parameters from generating
+   * patterns for every chunk of the whole string and its encodings.
+   */
+  aggregate?: boolean;
+  /** Allow trailing `=` padding after the final chunk (base64/32). */
+  optionalPadding?: boolean;
 }
 
-function credentialPatterns(url: string): CredentialPattern[] {
+interface CredentialScrubber {
+  patterns: CredentialPattern[];
+  /** Component strings (chunked) for the NFKC-normalized search. */
+  needles: string[];
+  /**
+   * Chunk strings registered past the pattern-source budget: searched
+   * literally (case-insensitively) instead of by regex, so the plain
+   * echo still scrubs without compiling more patterns.
+   */
+  literalNeedles: string[];
+}
+
+/**
+ * Total regex-source budget across all patterns. Past it, later
+ * components register literal-only chunk patterns (cheap, and the
+ * plain echo still scrubs) instead of per-character patterns, so a
+ * pathological aggregate URL cannot exhaust memory or stall the CLI.
+ */
+const MAX_PATTERN_SOURCE = 1024 * 1024;
+
+function credentialPatterns(url: string): CredentialScrubber {
   const patterns = new Map<string, CredentialPattern>();
+  const needles = new Set<string>();
+  const literalNeedles = new Set<string>();
   const visited = new Set<string>();
-  const addPattern = (source: string, length: number) => {
-    if (!patterns.has(source)) {
-      patterns.set(source, { regex: new RegExp(source, "g"), length });
+  let patternSourceTotal = 0;
+  const addPattern = (source: string, length: number, flags = "g") => {
+    const key = `${flags}\u0000${source}`;
+    if (patterns.has(key)) return;
+    patternSourceTotal += source.length;
+    try {
+      patterns.set(key, { regex: new RegExp(source, flags), length });
+    } catch {
+      // Never let pattern construction throw — the SyntaxError text
+      // embeds the regex source, which encodes the credential, and
+      // printing it would leak the very secret being scrubbed.
+      // Chunking keeps sources small; this is belt and braces.
     }
+  };
+  /**
+   * Register one candidate string: chunked per-character patterns
+   * (or literal-only chunks past the source budget), plus chunked
+   * needles for the NFKC search.
+   */
+  const addCandidate = (
+    candidate: string,
+    separator?: string,
+    optionalPadding = false,
+  ) => {
+    const chunks = chunkComponent(candidate);
+    chunks.forEach((chunk, i) => {
+      needles.add(chunk);
+      if (patternSourceTotal > MAX_PATTERN_SOURCE) {
+        literalNeedles.add(chunk);
+      } else {
+        // Base64/base32 are registered unpadded with optional padding
+        // on the final chunk, instead of registering padded and
+        // unpadded variants as separate pattern sets.
+        const padding =
+          optionalPadding && i === chunks.length - 1
+            ? "(?:(?:=|%3[dD]){0,6})"
+            : "";
+        addPattern(
+          componentPatternSource(chunk, separator) + padding,
+          chunk.length,
+        );
+      }
+    });
   };
 
   const add = (value: string | null | undefined, options: AddOptions = {}) => {
@@ -584,7 +844,9 @@ function credentialPatterns(url: string): CredentialPattern[] {
       encodeDepth,
       options.subcomponent ? "sub" : "whole",
       options.genericSegment ? "generic" : "specific",
-      options.whitespaceBetween ? "ws" : "tight",
+      options.separator ?? "tight",
+      options.aggregate ? "aggregate" : "single",
+      options.optionalPadding ? "pad" : "nopad",
       value,
     ].join("\u0000");
     if (visited.has(visitKey)) return;
@@ -602,11 +864,14 @@ function credentialPatterns(url: string): CredentialPattern[] {
       return;
     }
     // A short purely numeric or repeated-character piece (`123` in
-    // `user:123`, `1111`) is not specific enough to scrub bare.
+    // `user:123`, `1111`) is not specific enough to scrub bare. The
+    // numeric threshold is 6 digits: `user:1234567` is credential
+    // material and its numeric half must not echo bare, while a
+    // 4-5 digit piece collides with ordinary numbers in logs.
     if (
       options.subcomponent &&
-      value.length < 8 &&
-      (/^\d+$/.test(value) || /^(.)\1+$/.test(value))
+      ((value.length < 6 && /^\d+$/.test(value)) ||
+        (value.length < 8 && /^(.)\1+$/.test(value)))
     ) {
       return;
     }
@@ -635,12 +900,14 @@ function credentialPatterns(url: string): CredentialPattern[] {
       candidates.add(value.replace(/\+/g, " "));
     }
 
+    // A long aggregate (whole query/fragment) is covered piecewise
+    // by its registered components; registering the whole string and
+    // its encodings would multiply patterns for no extra coverage.
+    const registerWhole = !(options.aggregate && value.length > 512);
     for (const candidate of candidates) {
+      if (!registerWhole) break;
       if (candidate.length >= MIN_CREDENTIAL_COMPONENT) {
-        addPattern(
-          componentPatternSource(candidate, options.whitespaceBetween),
-          candidate.length,
-        );
+        addCandidate(candidate, options.separator, options.optionalPadding);
       } else if (candidate !== value && candidate.length > 0) {
         // Too short to scrub literally without mangling ordinary text,
         // but its percent-encoded form is specific enough to scrub.
@@ -663,11 +930,18 @@ function credentialPatterns(url: string): CredentialPattern[] {
     // delimiter, from the raw and both decoded spellings, recursively
     // (a piece can itself contain delimiters). Pieces are strictly
     // shorter than the whole, so this terminates.
-    const splitSources = new Set<string>([
-      value,
-      ...(decodedPlus !== null ? [decodedPlus] : []),
-      ...(decodedSpace !== null ? [decodedSpace] : []),
-    ]);
+    // Long encoded forms are not split into sub-components: their
+    // chunk patterns already cover the echo piecewise, and splitting
+    // a multi-kilobyte base64 on every `+`/`/`/`=` multiplies
+    // patterns quadratically for no extra coverage.
+    const splitSources =
+      encodeDepth === 1 && value.length > 256
+        ? new Set<string>()
+        : new Set<string>([
+            value,
+            ...(decodedPlus !== null ? [decodedPlus] : []),
+            ...(decodedSpace !== null ? [decodedSpace] : []),
+          ]);
     for (const source of splitSources) {
       for (const piece of source.split(SUBCOMPONENT_DELIMITER)) {
         if (piece.length >= MIN_CREDENTIAL_COMPONENT && piece !== value) {
@@ -680,9 +954,10 @@ function credentialPatterns(url: string): CredentialPattern[] {
       // register vocabulary (`name` in `user-name`, `beta` in
       // `mainnet-beta`) and mangle ordinary text.
       for (const piece of source.split(/[-_]+/)) {
-        const credentialLike =
-          piece.length >= 8 ||
-          (piece.length >= 6 && /[A-Za-z]/.test(piece) && /\d/.test(piece));
+        // 6+ characters is credential-like on its own (`prefix-Abcdefg`
+        // must not echo its tail bare); shorter pieces are vocabulary
+        // too often (`beta` in `mainnet-beta`, `name` in `user-name`).
+        const credentialLike = piece.length >= 6;
         if (
           credentialLike &&
           piece !== value &&
@@ -693,12 +968,16 @@ function credentialPatterns(url: string): CredentialPattern[] {
       }
     }
 
-    // Encoded forms through the same pipeline: base64 (standard and
-    // URL-safe, padded and unpadded, whitespace-tolerant for MIME
-    // wrapping) and hex, of the raw and decoded spellings. An RPC
-    // echoing an Authorization header, just the encoded password, a
-    // percent-encoded base64, or a base64/hex query key must not leak.
-    if (encodeDepth === 0) {
+    // Encoded forms through the same pipeline, of the raw and decoded
+    // spellings: base64 (standard and URL-safe, padded and unpadded,
+    // whitespace-tolerant for MIME wrapping) of the UTF-8 and
+    // UTF-16LE/BE bytes — the UTF-16 form is what some stacks emit
+    // for `Authorization: Basic` — hex of the same byte strings
+    // (separator-tolerant: `53 45 43`, `53:45:43`), base32/base32hex
+    // (grouping-tolerant), and base58. An RPC echoing an
+    // Authorization header, just the encoded password, a
+    // percent-encoded base64, or an encoded query key must not leak.
+    if (encodeDepth === 0 && registerWhole) {
       const sources = new Set<string>();
       for (const source of [value, decodedPlus, decodedSpace]) {
         if (source !== null && source.length >= MIN_CREDENTIAL_COMPONENT) {
@@ -706,19 +985,42 @@ function credentialPatterns(url: string): CredentialPattern[] {
         }
       }
       for (const source of sources) {
-        const base64 = Buffer.from(source, "utf8").toString("base64");
-        const urlSafe = base64.replace(/\+/g, "-").replace(/\//g, "_");
-        for (const variant of [
-          base64,
-          base64.replace(/=+$/, ""),
-          urlSafe,
-          urlSafe.replace(/=+$/, ""),
-        ]) {
-          add(variant, { encodeDepth: 1, whitespaceBetween: true });
+        const byteForms = [
+          Buffer.from(source, "utf8"),
+          Buffer.from(source, "utf16le"),
+          utf16beBytes(source),
+        ];
+        for (const bytes of byteForms) {
+          const base64 = bytes.toString("base64");
+          const urlSafe = base64.replace(/\+/g, "-").replace(/\//g, "_");
+          for (const variant of [
+            base64.replace(/=+$/, ""),
+            urlSafe.replace(/=+$/, ""),
+          ]) {
+            add(variant, {
+              encodeDepth: 1,
+              separator: "\\s",
+              optionalPadding: true,
+            });
+          }
+          add(bytes.toString("hex"), {
+            encodeDepth: 1,
+            separator: "[\\s:.,_-]",
+          });
         }
-        add(Buffer.from(source, "utf8").toString("hex"), {
-          encodeDepth: 1,
-        });
+        const utf8 = byteForms[0];
+        for (const alphabet of [
+          "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567",
+          "0123456789ABCDEFGHIJKLMNOPQRSTUV",
+        ]) {
+          const base32 = encodeBase32(utf8, alphabet);
+          add(base32.replace(/=+$/, ""), {
+            encodeDepth: 1,
+            separator: "[\\s-]",
+            optionalPadding: true,
+          });
+        }
+        add(encodeBase58(utf8), { encodeDepth: 1 });
       }
     }
   };
@@ -763,9 +1065,15 @@ function credentialPatterns(url: string): CredentialPattern[] {
         add(rawCredentials);
       }
     }
-    // Credential-like host labels (key-in-subdomain providers).
+    // Credential-like host labels (key-in-subdomain providers),
+    // including hyphen/underscore forms; the separator-stripped core
+    // is registered too, since an echo may drop the separator.
     for (const label of parsed.hostname.split(".")) {
-      if (looksLikeCredentialHostLabel(label)) add(label);
+      if (looksLikeCredentialHostLabel(label)) {
+        add(label);
+        const core = label.replace(/[-_]/g, "");
+        if (core !== label) add(core);
+      }
     }
     const segments = parsed.pathname.split("/").filter((s) => s.length > 0);
     segments.forEach((segment, i) => {
@@ -789,11 +1097,11 @@ function credentialPatterns(url: string): CredentialPattern[] {
       }
     });
     if (parsed.search.length > 1) {
-      add(parsed.search.slice(1));
+      add(parsed.search.slice(1), { aggregate: true });
       addKeyValues(parsed.search.slice(1));
     }
     if (parsed.hash.length > 1) {
-      add(parsed.hash.slice(1));
+      add(parsed.hash.slice(1), { aggregate: true });
       addKeyValues(parsed.hash.slice(1));
     }
   } catch {
@@ -807,10 +1115,154 @@ function credentialPatterns(url: string): CredentialPattern[] {
       }
     }
   }
-  // Longest first, so a component that contains another is replaced whole.
-  return [...patterns.values()].sort(
-    (a, b) => b.length - a.length || b.regex.source.length - a.regex.source.length,
-  );
+  return {
+    // Longest first, so a component that contains another is
+    // replaced whole.
+    patterns: [...patterns.values()].sort(
+      (a, b) =>
+        b.length - a.length || b.regex.source.length - a.regex.source.length,
+    ),
+    needles: [...needles].sort((a, b) => b.length - a.length),
+    literalNeedles: [...literalNeedles].sort((a, b) => b.length - a.length),
+  };
+}
+
+/**
+ * Spans of the placeholders already present in `text`. A pattern or
+ * needle match inside a placeholder (a credential component equal to
+ * the word "redacted", say) must not break the placeholder apart.
+ */
+function placeholderRanges(text: string): Array<[number, number]> {
+  const ranges: Array<[number, number]> = [];
+  for (const placeholder of [REDACTED_PLACEHOLDER, REDACTED_URL_PLACEHOLDER]) {
+    let from = 0;
+    for (;;) {
+      const at = text.indexOf(placeholder, from);
+      if (at === -1) break;
+      ranges.push([at, at + placeholder.length]);
+      from = at + placeholder.length;
+    }
+  }
+  return ranges.sort((a, b) => a[0] - b[0]);
+}
+
+/** Subtract protected ranges from spans, splitting spans as needed. */
+function subtractRanges(
+  spans: Array<[number, number]>,
+  protectedRanges: Array<[number, number]>,
+): Array<[number, number]> {
+  if (protectedRanges.length === 0) return spans;
+  const result: Array<[number, number]> = [];
+  for (const [start, end] of spans) {
+    let pieces: Array<[number, number]> = [[start, end]];
+    for (const [pStart, pEnd] of protectedRanges) {
+      const next: Array<[number, number]> = [];
+      for (const [a, b] of pieces) {
+        if (pEnd <= a || pStart >= b) {
+          next.push([a, b]);
+          continue;
+        }
+        if (a < pStart) next.push([a, pStart]);
+        if (pEnd < b) next.push([pEnd, b]);
+      }
+      pieces = next;
+    }
+    result.push(...pieces.filter(([a, b]) => b > a));
+  }
+  return result;
+}
+
+/**
+ * Replace the union of `spans` in `text` with `placeholder`.
+ * Overlapping and adjacent spans merge, so chunk patterns that match
+ * at overlapping offsets (a periodic long secret, say) cover the
+ * whole echo instead of leaving the gaps a sequential
+ * replace-one-pattern-at-a-time pass would strand between
+ * placeholders.
+ */
+function replaceSpans(
+  text: string,
+  spans: Array<[number, number]>,
+  placeholder: string,
+): string {
+  const usable = subtractRanges(spans, placeholderRanges(text));
+  if (usable.length === 0) return text;
+  usable.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
+  let result = "";
+  let cursor = 0;
+  let mergeStart = -1;
+  let mergeEnd = -1;
+  const flush = () => {
+    if (mergeStart === -1) return;
+    result += text.slice(cursor, mergeStart) + placeholder;
+    cursor = mergeEnd;
+    mergeStart = -1;
+    mergeEnd = -1;
+  };
+  for (const [start, end] of usable) {
+    if (mergeStart !== -1 && start <= mergeEnd) {
+      mergeEnd = Math.max(mergeEnd, end);
+    } else {
+      flush();
+      mergeStart = start;
+      mergeEnd = end;
+    }
+  }
+  flush();
+  return result + text.slice(cursor);
+}
+
+/**
+ * Find spans of `text` whose folded form contains a folded needle.
+ * Folding is per code point with a map from each folded code unit
+ * back to the original span, so a match replaces exactly the
+ * original characters (a ligature expanding to two letters, a
+ * circled digit, ...). With `nfkc`, folding is NFKC normalization
+ * plus case-folding — the mathematical-bold / circled / Kelvin-sign
+ * / long-s echo forms — and pure-ASCII text is skipped, where NFKC
+ * changes nothing and the regex patterns already cover case-flipped
+ * echoes. Without it, folding is case only: the literal search for
+ * chunks registered past the pattern-source budget.
+ */
+function foldedNeedleSpans(
+  text: string,
+  foldedNeedles: readonly string[],
+  nfkc: boolean,
+): Array<[number, number]> {
+  if (foldedNeedles.length === 0) return [];
+  if (nfkc && !/[^\x00-\x7f]/.test(text)) return [];
+  let folded = "";
+  const spanStart: number[] = [];
+  const spanEnd: number[] = [];
+  let index = 0;
+  for (const char of text) {
+    const piece = (nfkc ? char.normalize("NFKC") : char).toUpperCase();
+    for (let i = 0; i < piece.length; i++) {
+      spanStart.push(index);
+      spanEnd.push(index + char.length);
+    }
+    folded += piece;
+    index += char.length;
+  }
+  const spans: Array<[number, number]> = [];
+  for (const needle of foldedNeedles) {
+    if (needle.length < MIN_CREDENTIAL_COMPONENT) continue;
+    let from = 0;
+    for (;;) {
+      const at = folded.indexOf(needle, from);
+      if (at === -1) break;
+      spans.push([spanStart[at], spanEnd[at + needle.length - 1]]);
+      from = at + 1;
+    }
+  }
+  return spans;
+}
+
+/** Fold a needle the same way foldedNeedleSpans folds the text. */
+function foldNeedle(needle: string, nfkc: boolean): string {
+  return [...needle]
+    .map((char) => (nfkc ? char.normalize("NFKC") : char).toUpperCase())
+    .join("");
 }
 
 const REDACTED_PLACEHOLDER = "\ue000redacted\ue001";
@@ -823,9 +1275,29 @@ const REDACTED_URL_PLACEHOLDER = "\ue000redacted-url\ue001";
  * error — or a program log on a successful call — may echo just the
  * API key or userinfo without the rest of the URL. Building the
  * patterns once matters when scrubbing many log lines.
+ *
+ * The pipeline is redact → sanitize → redact, and the order is the
+ * security property: sanitizing removes escape sequences and
+ * invisible/format characters, so a secret with escapes or
+ * zero-width characters interleaved between its characters is only
+ * recognizable *after* sanitizing reassembles it. Redacting first
+ * catches the plain and encoded forms before sanitizing can disturb
+ * them (an OSC hyperlink wrapping a key, say); sanitizing then
+ * strips the terminal attacks; the second redaction scrubs whatever
+ * the stripping reassembled. The output is therefore both
+ * terminal-safe and credential-free, and callers must not sanitize
+ * again afterwards expecting more safety — there is nothing left
+ * for a later sanitize to remove, and redaction has already run on
+ * the sanitized text.
  */
 export function createRpcRedactor(url: string): (text: string) => string {
-  const patterns = url ? credentialPatterns(url) : [];
+  const { patterns, needles, literalNeedles } = url
+    ? credentialPatterns(url)
+    : { patterns: [], needles: [], literalNeedles: [] };
+  const foldedNeedles = [...new Set(needles.map((n) => foldNeedle(n, true)))];
+  const foldedLiteralNeedles = [
+    ...new Set(literalNeedles.map((n) => foldNeedle(n, false))),
+  ];
   const redactedUrl = redactRpcUrl(url);
   let pathname = "";
   let search = "";
@@ -836,20 +1308,51 @@ export function createRpcRedactor(url: string): (text: string) => string {
   } catch {
     // url itself was unparseable; the component scrub still applies.
   }
-  return (text: string): string => {
+  const applyPatterns = (input: string, neutralizePlaceholders: boolean) => {
     // Placeholders keep the inserted `<redacted>` markers and the
     // redacted URL's host from being re-scrubbed by later patterns
     // (a credential component equal to a host label must not mangle
-    // the very host we chose to keep). Any placeholder characters
-    // already in the input are neutralized first.
-    let result = text.replace(/[\ue000\ue001]/g, "�");
+    // the very host we chose to keep). Placeholder characters
+    // already in the original input are neutralized first; the
+    // second pipeline pass must preserve our own placeholders.
+    let result = neutralizePlaceholders
+      ? input.replace(/[\ue000\ue001]/g, "�")
+      : input;
     if (url) result = result.split(url).join(REDACTED_URL_PLACEHOLDER);
     if (pathname.length > 1) result = result.split(pathname).join("/");
     if (search.length > 1) result = result.split(search).join("");
+    // NFKC-variant spans first, then every regex pattern and literal
+    // needle matched against the same snapshot and merged (see
+    // replaceSpans): sequential replacement strands fragments of a
+    // long periodic secret between placeholders.
+    result = replaceSpans(
+      result,
+      foldedNeedleSpans(result, foldedNeedles, true),
+      REDACTED_PLACEHOLDER,
+    );
+    const spans: Array<[number, number]> = foldedNeedleSpans(
+      result,
+      foldedLiteralNeedles,
+      false,
+    );
     for (const pattern of patterns) {
-      result = result.replace(pattern.regex, REDACTED_PLACEHOLDER);
+      pattern.regex.lastIndex = 0;
+      let match: RegExpExecArray | null;
+      while ((match = pattern.regex.exec(result)) !== null) {
+        if (match[0].length === 0) {
+          pattern.regex.lastIndex++;
+          continue;
+        }
+        spans.push([match.index, match.index + match[0].length]);
+      }
     }
-    return result
+    return replaceSpans(result, spans, REDACTED_PLACEHOLDER);
+  };
+  return (text: string): string => {
+    const firstPass = applyPatterns(text, true);
+    const sanitized = sanitizeTerminalText(firstPass);
+    const secondPass = applyPatterns(sanitized, false);
+    return secondPass
       .split(REDACTED_URL_PLACEHOLDER)
       .join(redactedUrl)
       .split(REDACTED_PLACEHOLDER)
