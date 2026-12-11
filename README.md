@@ -1,0 +1,218 @@
+# solana-tx-inspector
+
+A TypeScript command-line tool to inspect and decode Solana transactions and
+accounts through any Solana JSON-RPC endpoint. It turns the raw RPC response
+into a readable summary: status, slot, block time, fee, compute units,
+programs called (with names for well-known programs), SOL and token balance
+changes, and program logs.
+
+Built with [`@solana/web3.js`](https://www.npmjs.com/package/@solana/web3.js)
+(1.x) and strict TypeScript. No API key is required — it defaults to the
+public mainnet RPC endpoint.
+
+## Features
+
+- **`tx <signature>`** — summarize a transaction:
+  - status (`success` / `failed`, with the RPC error object when failed)
+  - slot, block time (UTC), fee in lamports and SOL, compute units consumed
+  - programs called, split into outer instructions and inner (CPI) calls,
+    with human-readable names for well-known programs (System, SPL Token,
+    Token-2022, Associated Token Account, Compute Budget, Memo, Jupiter v6,
+    Orca Whirlpools, Raydium, and more)
+  - per-account SOL balance changes (pre / post / delta)
+  - per-account token balance changes (mint, owner, raw and UI amounts)
+  - program logs, neatly truncated in the middle when long
+  - supports legacy, v0, and v1 transactions
+- **`account <address>`** — show an account's owner program, balance in
+  lamports and SOL, executable flag, data length, and rent epoch
+  (the u64::MAX rent-exempt sentinel is reported exactly).
+- **`--json`** output for scripting, **`--rpc <url>`** to target any cluster
+  or provider, and friendly validation errors with non-zero exit codes for
+  malformed signatures/addresses.
+
+## Prerequisites
+
+- Node.js >= 18
+- npm
+
+## Install and build
+
+```bash
+git clone https://github.com/w2yiannn-arch/solana-tx-inspector.git
+cd solana-tx-inspector
+npm install
+npm run build
+```
+
+## Usage
+
+```bash
+# Inspect a transaction (defaults to mainnet-beta public RPC)
+node dist/cli.js tx <signature>
+
+# Inspect an account
+node dist/cli.js account <address>
+
+# Machine-readable output
+node dist/cli.js account <address> --json
+
+# Use a different cluster / RPC provider
+node dist/cli.js tx <signature> --rpc https://api.devnet.solana.com
+
+# Help
+node dist/cli.js --help
+```
+
+After `npm link` (or a global install), the same commands are available as
+`solana-tx-inspector tx ...` via the package `bin` entry.
+
+### Options
+
+| Option        | Description                                                   |
+| ------------- | ------------------------------------------------------------- |
+| `--rpc <url>` | JSON-RPC endpoint (default: `https://api.mainnet-beta.solana.com`) |
+| `--json`      | Print machine-readable JSON instead of text                   |
+| `-h, --help`  | Show help                                                     |
+
+## Example: transaction
+
+Real output from mainnet-beta (a swap transaction that invokes Jupiter
+Aggregator v6, Orca Whirlpools, and Raydium CLMM via CPI; token changes and logs
+trimmed for brevity — the full run also prints every token balance change and
+the program logs, truncating long log output in the middle):
+
+```bash
+node dist/cli.js tx 5jNxGpBWKumaA4da83dHUs6eYnNgtDwxcQyVH7BV1cFkGW16dadmxka6v9uRis2FZPm6hhVhXsxub3t8nEBUGkJK
+```
+
+```text
+Transaction: 5jNxGpBWKumaA4da83dHUs6eYnNgtDwxcQyVH7BV1cFkGW16dadmxka6v9uRis2FZPm6hhVhXsxub3t8nEBUGkJK
+Status:      success
+Slot:        480,161,256
+Block time:  2026-12-11 10:01:28 UTC
+Fee:         13,364 lamports (0.000013364 SOL)
+Compute:     248,067 units
+
+Programs called:
+  [outer] SPL Token Program (TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA)
+  [outer] Associated Token Account Program (ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL)
+  [outer] 6Vo3245eszAb5wuqEMw8mGdbfRUdKbHhDHP5LcaGuTAB
+  [inner] SPL Token Program (TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA)
+  [inner] System Program (11111111111111111111111111111111)
+  [inner] Jupiter Aggregator v6 (JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4)
+  [inner] DRVSpZ2YUYYKgZP8XtLhAGtT1zYSCKzeHfb4DgRnrgqD
+  [inner] Orca Whirlpools (whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc)
+  [inner] Raydium CLMM (CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK)
+  [inner] 6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P
+  [inner] Token-2022 Program (TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb)
+
+SOL balance changes:
+  FHpcNSe6tb2n15bAdq4BkeYWGyZKFD7yLYrH92ng7wCT
+    45.082875069 SOL -> 45.08210723 SOL  (-767,839 lamports (-0.000767839 SOL))
+  G2oZrd1kAUrWE1E4YPZoMi9euBeGgvtKVj5CHSdwazx
+    11.183288959 SOL -> 11.184043434 SOL  (+754,475 lamports (+0.000754475 SOL))
+  5YxQFdt3Tr9zJLvkFccqXVUwhdTWJQc1fFg2YPbxvxeD
+    1.887523639 SOL -> 1.887931283 SOL  (+407,644 lamports (+0.000407644 SOL))
+  7CoLodcm9h4EAFKpcPbT34yk3MkpeWjsBqXVidfbrfQ7
+    372.412522989 SOL -> 372.371376223 SOL  (-41,146,766 lamports (-0.041146766 SOL))
+  9zuk9gdP3YBWD1H18ZjgEhrQD6p8E48oHVShK947W93f
+    29.990022878 SOL -> 30.076507722 SOL  (+86,484,844 lamports (+0.086484844 SOL))
+  BFAWVmF5aoALggQ9Y2RpTijpYKRESxcdNe6JDNZEpoxC
+    4443.974726197 SOL -> 4443.928980475 SOL  (-45,745,722 lamports (-0.045745722 SOL))
+
+Token balance changes:
+  UUUXQdoC85FmgUgDMfYj3UsBWMLSjU7gVj4QmYGdMRx (mint Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB)
+    75419.591288 -> 75414.608089 (raw 75419591288 -> 75414608089, 6 decimals)
+    owner: UUUXQdoC85FmgUgDMfYj3UsBWMLSjU7gVj4QmYGdMRx
+  2w6WUGXVeUPeGpJTUSNu4btbpMkFtmjrQgpKi149it7K (mint Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB)
+    5898.518605 -> 5900.87815 (raw 5898518605 -> 5900878150, 6 decimals)
+    owner: ExcBWu8fGPdJiaF1b1z3iEef38sjQJks8xvj6M85pPY6
+  3F72P7DKhYUZtTtz7WcgTcqcTe8trr2z8TBRw2mVXtnr (mint EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v)
+    319.027832 -> 319.040332 (raw 319027832 -> 319040332, 6 decimals)
+    owner: KfHbT5Jrr5SV3CDkQVCLiSNWyVv5DmuVaCzbAHrzMFQ
+  ... (further token balance changes trimmed) ...
+
+Program logs:
+  Program TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA invoke [1]
+  Program TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA consumed 105 of 297869 compute units
+  Program TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA success
+  Program TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA invoke [1]
+  Program TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA consumed 105 of 297764 compute units
+  Program TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA success
+  ... (remaining log lines trimmed) ...
+```
+
+## Example: account
+
+Real output from mainnet-beta (the USDC mint account):
+
+```bash
+node dist/cli.js account EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v
+```
+
+```text
+Account:     EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v
+Owner:       SPL Token Program (TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA)
+Balance:     564,001,705,209 lamports (564.001705209 SOL)
+Executable:  no
+Data length: 82 bytes
+Rent epoch:  18446744073709551615 (rent-exempt)
+```
+
+The same account with `--json`:
+
+```bash
+node dist/cli.js account EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v --json
+```
+
+```json
+{
+  "address": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+  "exists": true,
+  "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+  "ownerName": "SPL Token Program",
+  "lamports": 564001705209,
+  "sol": "564.001705209",
+  "executable": false,
+  "dataLength": 82,
+  "rentEpoch": "18446744073709551615"
+}
+```
+
+Note: account balances change over time, so re-running the account example
+will show the current balance rather than the snapshot above. Transaction
+output is immutable for a given signature.
+
+## Tests
+
+```bash
+npm test
+```
+
+This builds the project and runs the unit tests (`node:test`, no extra test
+framework) covering lamport/SOL formatting, base58 validation, log
+truncation, and known-program lookup.
+
+## Project structure
+
+```text
+src/
+  cli.ts       Argument parsing, help text, and human-readable printing
+  rpc.ts       RPC calls (@solana/web3.js) and transaction/account summaries
+  format.ts    Lamport/SOL formatting, base58 validation, log truncation
+  programs.ts  Well-known program ID -> name mapping
+test/
+  format.test.mjs  Unit tests for formatting and validation helpers
+```
+
+## Notes
+
+- The public mainnet RPC is rate-limited and only keeps recent transaction
+  history; for heavy use or old transactions, pass a provider endpoint with
+  `--rpc`.
+- Transactions are fetched with `maxSupportedTransactionVersion: 1`, so v1
+  transactions (now live on mainnet) decode instead of erroring.
+
+## License
+
+MIT — see [LICENSE](LICENSE). Copyright (c) 2026 Andriansyah.

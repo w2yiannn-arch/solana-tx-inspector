@@ -1,0 +1,38 @@
+{
+    "author": "Andriansyah",
+    "bin": {
+        "solana-tx-inspector": "dist/cli.js"
+    },
+    "dependencies": {
+        "@solana/web3.js": "^1.98.4"
+    },
+    "description": "A TypeScript CLI to inspect and decode Solana transactions and accounts via JSON-RPC.",
+    "devDependencies": {
+        "@types/node": "^22.20.8",
+        "typescript": "^5.9.3"
+    },
+    "engines": {
+        "node": ">=18"
+    },
+    "files": [
+        "dist"
+    ],
+    "keywords": [
+        "solana",
+        "blockchain",
+        "cli",
+        "typescript",
+        "web3"
+    ],
+    "license": "MIT",
+    "main": "dist/cli.js",
+    "name": "solana-tx-inspector",
+    "scripts": {
+        "build": "tsc",
+        "dev": "npm run build && node dist/cli.js",
+        "start": "node dist/cli.js",
+        "test": "npm run build && node --test test/format.test.mjs"
+    },
+    "type": "commonjs",
+    "version": "1.0.0"
+}
