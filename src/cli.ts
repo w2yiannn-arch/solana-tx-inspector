@@ -318,8 +318,10 @@ async function main(): Promise<void> {
     if (options.command === "tx") {
       const summary = await fetchTransactionSummary(connection, options.target);
       if (!summary) {
+        // The supplied signature is not echoed, here or in any
+        // other error message; the user can see what they typed.
         fail(
-          `transaction ${options.target} was not found via ${redactRpcUrl(options.rpcUrl)}. ` +
+          `transaction was not found via ${redactRpcUrl(options.rpcUrl)}. ` +
             "It may not exist, may be too old for this RPC's history, or may belong to a different cluster (check --rpc).",
           options.json,
         );

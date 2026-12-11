@@ -521,6 +521,54 @@ function tokenChanges(tx: ParsedTransactionWithMeta): TokenBalanceChange[] {
   return changes;
 }
 
+/**
+ * Reject a `meta.err` nested absurdly deep (or with an absurd node
+ * count) as malformed data. Real error objects are a few levels
+ * deep (`{InstructionError: [0, {Custom: 1}]}`); a value nested
+ * tens of thousands of levels — which JSON.parse accepts — would
+ * otherwise overflow the stack in the CLI's scrubbing/printing
+ * recursion and surface as a mislabeled request failure. The walk
+ * is iterative and counts nodes, so cyclic structures constructed
+ * by a library caller are rejected by the same limits instead of
+ * looping. The error message never echoes err content.
+ */
+const MAX_META_ERR_DEPTH = 100;
+const MAX_META_ERR_NODES = 10_000;
+
+function assertMetaErrShape(err: unknown): void {
+  if (err === null || typeof err !== "object") return;
+  let nodes = 0;
+  const stack: Array<[unknown, number]> = [[err, 1]];
+  while (stack.length > 0) {
+    const [value, depth] = stack.pop() as [unknown, number];
+    nodes++;
+    if (depth > MAX_META_ERR_DEPTH || nodes > MAX_META_ERR_NODES) {
+      throw new MalformedRpcResponseError(
+        `meta.err is nested too deeply or too large ` +
+          `(limit ${MAX_META_ERR_DEPTH} levels / ${MAX_META_ERR_NODES} nodes)`,
+      );
+    }
+    if (value !== null && typeof value === "object") {
+      const children = Array.isArray(value)
+        ? value
+        : Object.values(value);
+      for (const child of children) {
+        if (child !== null && typeof child === "object") {
+          stack.push([child, depth + 1]);
+        } else {
+          nodes++;
+          if (nodes > MAX_META_ERR_NODES) {
+            throw new MalformedRpcResponseError(
+              `meta.err is nested too deeply or too large ` +
+                `(limit ${MAX_META_ERR_DEPTH} levels / ${MAX_META_ERR_NODES} nodes)`,
+            );
+          }
+        }
+      }
+    }
+  }
+}
+
 /** Build a plain-object summary from a parsed transaction response. */
 export function summarizeTransaction(
   signature: string,
@@ -547,9 +595,10 @@ export function summarizeTransaction(
     responseSignature !== null &&
     responseSignature !== signature
   ) {
+    // Neither signature is echoed: error messages never repeat the
+    // supplied signature back (see format.ts validateSignature).
     throw new MalformedRpcResponseError(
-      `response signature "${truncateForDisplay(String(responseSignature))}" ` +
-        `does not match the requested signature "${truncateForDisplay(signature)}"`,
+      "response signature does not match the requested signature",
     );
   }
   // A transaction always has at least the fee payer in its account
@@ -580,6 +629,7 @@ export function summarizeTransaction(
       "logMessages is not an array of strings",
     );
   }
+  assertMetaErrShape(meta?.err);
   const fee =
     meta?.fee === undefined || meta?.fee === null
       ? null

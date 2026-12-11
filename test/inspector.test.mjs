@@ -1966,9 +1966,10 @@ test("redaction: BOM base64, context base64, grouped encodings, 0x lists", () =>
       "echo <redacted>",
     );
   }
-  // Base64 with surrounding context at every prefix alignment: the
-  // secret-bearing groups scrub whole; groups encoding only the
-  // context itself may remain (like the word Bearer in plain text).
+  // Base64 with surrounding context at every prefix alignment: a
+  // contiguous token is decoded and scrubbed whole, context
+  // included; grouped/wrapped spellings scrub the secret-bearing
+  // groups (a group encoding only the context itself may remain).
   for (const echoed of [
     Buffer.from(`x${secret}`).toString("base64"),
     Buffer.from(`xx${secret}`).toString("base64"),
@@ -1981,7 +1982,7 @@ test("redaction: BOM base64, context base64, grouped encodings, 0x lists", () =>
     );
   }
   // Trailing context after a multiple-of-3 secret encodes in its
-  // own group; that context-only group may remain.
+  // own group; the contiguous token still scrubs whole.
   for (const echoed of [
     Buffer.from(`${secret}x`).toString("base64"),
     Buffer.from(`${secret}xx`).toString("base64"),
@@ -1994,7 +1995,9 @@ test("redaction: BOM base64, context base64, grouped encodings, 0x lists", () =>
     `echo ${Buffer.from(`Bearer ${secret}`).toString("base64")} end`,
     url,
   );
-  assert.ok(bearer.startsWith("echo QmVhcmVy<redacted>"), bearer);
+  // A contiguous context token is decoded by the decoded-echo
+  // pass and scrubbed whole, context group included.
+  assert.equal(bearer, "echo <redacted> end");
   const json = redactRpcUrlInText(
     `echo ${Buffer.from(JSON.stringify({ apiKey: secret })).toString("base64")} end`,
     url,
@@ -2259,4 +2262,327 @@ test("CLI never echoes supplied signature, address, command, or option", () => {
       `${args.join(" ")} -> ${result.stderr}`,
     );
   }
+});
+
+test("redaction: 0x byte lists with any separator, and character-encoded 0x lists", () => {
+  const secret = "SECRET123456";
+  const url = `https://rpc.example.com/?api-key=${secret}`;
+  const list = (sep) =>
+    [...Buffer.from(secret)]
+      .map((b) => `0x${b.toString(16).padStart(2, "0")}`)
+      .join(sep);
+  // Every non-alphanumeric separator between bytes, not only
+  // whitespace/comma/semicolon/brackets.
+  for (const sep of [" ", ", ", "|", "/", "-", "_", ".", "@", "#", ":", ";", "~", "+", "=", "!", "?", "&", "*", "'", '"', "<>", "\\", "^", "`", "$", "%", "()"]) {
+    assert.equal(
+      redactRpcUrlInText(`echo ${list(sep)} end`, url),
+      "echo <redacted> end",
+      JSON.stringify(sep),
+    );
+  }
+  // The whole list spelled in a character encoding: prefixes and
+  // separators encoded too, so no hex digit is adjacent to the
+  // next in the raw text. Mixed spellings decode in one round.
+  const plain = list(", ");
+  const encoded = [
+    [...plain].map((c) => `%${c.charCodeAt(0).toString(16).padStart(2, "0")}`).join(""),
+    [...plain].map((c) => `%${c.charCodeAt(0).toString(16).padStart(2, "0").toUpperCase()}`).join(""),
+    [...plain].map((c) => `%25${c.charCodeAt(0).toString(16).padStart(2, "0")}`).join(""),
+    [...plain].map((c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`).join(""),
+    [...plain].map((c) => `\\x${c.charCodeAt(0).toString(16).padStart(2, "0")}`).join(""),
+    [...plain].map((c) => `\\${c.charCodeAt(0).toString(8).padStart(3, "0")}`).join(""),
+    [...plain].map((c) => `\\u{${c.charCodeAt(0).toString(16)}}`).join(""),
+    [...plain].map((c) => `&#${c.charCodeAt(0)};`).join(""),
+    [...plain].map((c) => `&#${c.charCodeAt(0)}`).join(""),
+    [...plain].map((c) => `&#x${c.charCodeAt(0).toString(16)};`).join(""),
+    [...plain].map((c) => `=${c.charCodeAt(0).toString(16).padStart(2, "0").toUpperCase()}`).join(""),
+    [...plain].map((c) => (c === " " ? "\u3000" : String.fromCodePoint(c.charCodeAt(0) + 0xfee0))).join(""),
+    [...plain].map((c) => `%u${c.charCodeAt(0).toString(16).padStart(4, "0")}`).join(""),
+    // Mixed: percent for some characters, JSON escape for others.
+    [...plain]
+      .map((c, i) =>
+        i % 2 === 0
+          ? `%${c.charCodeAt(0).toString(16).padStart(2, "0")}`
+          : `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
+      )
+      .join(""),
+    // Character-encoded separator-grouped hex (no 0x prefixes).
+    [...Buffer.from(secret).toString("hex").match(/../g).join("/")]
+      .map((c) => `%${c.charCodeAt(0).toString(16).padStart(2, "0")}`)
+      .join(""),
+  ];
+  for (const echoed of encoded) {
+    assert.equal(
+      redactRpcUrlInText(`echo ${echoed} end`, url),
+      "echo <redacted> end",
+      echoed.slice(0, 60),
+    );
+  }
+});
+
+test("redaction: skeleton separator gap is counted in characters, not code units", () => {
+  const url = "https://rpc.example.com/?api-key=SECRET123456";
+  // 5 and 8 emoji between characters are runs of 5 and 8
+  // characters (within the documented limit of 8), even though
+  // they are 10 and 16 UTF-16 code units.
+  for (const count of [5, 8]) {
+    const echoed = [..."SECRET123456"].join("\u{1F600}".repeat(count));
+    assert.equal(
+      redactRpcUrlInText(`echo ${echoed} end`, url),
+      "echo <redacted> end",
+      `${count} emoji`,
+    );
+  }
+  // 9 separator characters is past the documented limit.
+  const tooWide = [..."SECRET123456"].join("\u{1F600}".repeat(9));
+  assert.ok(redactRpcUrlInText(`echo ${tooWide} end`, url).includes("S"));
+});
+
+test("redaction: double re-encoding scrubs (base64/hex/base32/base58 combinations)", () => {
+  const secret = "SECRET123456";
+  const url = `https://rpc.example.com/?api-key=${secret}`;
+  const b64 = (s) => Buffer.from(s).toString("base64");
+  const hex = (s) => Buffer.from(s).toString("hex");
+  const base32 = (bytes, alphabet) => {
+    let bits = 0;
+    let value = 0;
+    let out = "";
+    for (const byte of bytes) {
+      value = (value << 8) | byte;
+      bits += 8;
+      while (bits >= 5) {
+        out += alphabet[(value >>> (bits - 5)) & 31];
+        bits -= 5;
+      }
+    }
+    if (bits > 0) out += alphabet[(value << (5 - bits)) & 31];
+    while (out.length % 8 !== 0) out += "=";
+    return out;
+  };
+  const base58 = (bytes) => {
+    const alphabet =
+      "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    const digits = [0];
+    for (const byte of bytes) {
+      let carry = byte;
+      for (let j = 0; j < digits.length; j++) {
+        carry += digits[j] * 256;
+        digits[j] = carry % 58;
+        carry = Math.floor(carry / 58);
+      }
+      while (carry > 0) {
+        digits.push(carry % 58);
+        carry = Math.floor(carry / 58);
+      }
+    }
+    return digits.reverse().map((d) => alphabet[d]).join("");
+  };
+  for (const echoed of [
+    b64(b64(secret)),
+    hex(hex(secret)),
+    b64(hex(secret)),
+    hex(b64(secret)),
+    b64(base32(Buffer.from(secret), "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")),
+    base58(Buffer.from(b64(secret))),
+    // Surrounding context in the outer layer.
+    b64(`xx${b64(secret)}`),
+    // Outer encoding of a 0x byte list.
+    b64(
+      [...Buffer.from(secret)]
+        .map((b) => `0x${b.toString(16).padStart(2, "0")}`)
+        .join(", "),
+    ),
+    // Offset/context forms of base32 and base58.
+    base32(Buffer.from(`x${secret}`), "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"),
+    base58(Buffer.from(`x${secret}`)),
+    // Base64 with surrounding context in the UTF-16 form.
+    Buffer.from(`Bearer ${secret}`, "utf16le").toString("base64"),
+    // Percent-encoded context base64, head/tail groups included.
+    [...b64(`Bearer ${secret}`)]
+      .map((c) => `%${c.charCodeAt(0).toString(16).padStart(2, "0")}`)
+      .join(""),
+  ]) {
+    assert.equal(
+      redactRpcUrlInText(`echo ${echoed} end`, url),
+      "echo <redacted> end",
+      echoed.slice(0, 60),
+    );
+  }
+  // Legitimate output is not mangled by token decoding: program
+  // IDs, ordinary log text, and base64 data that does not decode
+  // to credential material survive unchanged.
+  for (const legit of [
+    "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+    "Program log: transfer 1000 lamports success",
+    Buffer.from(
+      JSON.stringify({
+        amount: 1000,
+        mint: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      }),
+    ).toString("base64"),
+  ]) {
+    assert.equal(redactRpcUrlInText(`echo ${legit} end`, url), `echo ${legit} end`);
+  }
+});
+
+test("CLI scrubs encoded 0x lists and double encodings in logs, meta.err, and RPC errors", async () => {
+  const secret = "SECRET123456";
+  const list = [...Buffer.from(secret)]
+    .map((b) => `0x${b.toString(16).padStart(2, "0")}`)
+    .join("|");
+  const percentList = [...list]
+    .map((c) => `%${c.charCodeAt(0).toString(16).padStart(2, "0")}`)
+    .join("");
+  const doubleB64 = Buffer.from(Buffer.from(secret).toString("base64")).toString("base64");
+  const stub = await startRpcStub(() =>
+    txResultWithEcho({
+      err: { InstructionError: [0, { Custom: `key ${percentList}` }] },
+      logMessages: [`Program log: ${list}`, `Program log: ${doubleB64}`],
+    }),
+  );
+  try {
+    const rpc = `http://127.0.0.1:${stub.port}/v2/${secret}`;
+    for (const extra of [[], ["--json"]]) {
+      const result = await runCliAsync("tx", "1".repeat(64), ...extra, "--rpc", rpc);
+      assert.equal(result.status, 0, result.stderr);
+      assert.ok(!result.stdout.includes(list), result.stdout);
+      assert.ok(!result.stdout.includes(percentList), result.stdout);
+      assert.ok(!result.stdout.includes(doubleB64), result.stdout);
+      assert.ok(result.stdout.includes("<redacted>"), result.stdout);
+      if (extra.length) JSON.parse(result.stdout);
+    }
+  } finally {
+    await stub.close();
+  }
+  const errorStub = await startRpcStub(() => ({
+    error: { code: -32602, message: `invalid key ${percentList} ${doubleB64}` },
+  }));
+  try {
+    const result = await runCliAsync(
+      "account",
+      "11111111111111111111111111111111",
+      "--rpc",
+      `http://127.0.0.1:${errorStub.port}/v2/${secret}`,
+    );
+    assert.equal(result.status, 1);
+    assert.ok(!result.stderr.includes(percentList), result.stderr);
+    assert.ok(!result.stderr.includes(doubleB64), result.stderr);
+  } finally {
+    await errorStub.close();
+  }
+});
+
+test("malformed: deeply nested meta.err is malformed, not a stack-overflow request failure", async () => {
+  // Unit level: summarizeTransaction rejects it as malformed.
+  let deep = "x";
+  for (let i = 0; i < 20000; i++) deep = { a: deep };
+  const meta = {
+    err: deep,
+    fee: 5_000,
+    preBalances: [10_000, 0],
+    postBalances: [5_000, 0],
+    preTokenBalances: [],
+    postTokenBalances: [],
+    innerInstructions: [],
+    logMessages: [],
+  };
+  assert.throws(
+    () => summarizeTransaction("sig", fakeTx(meta)),
+    (error) =>
+      error instanceof MalformedRpcResponseError &&
+      /meta\.err is nested too deeply/.test(error.message),
+  );
+  // A normal shallow err still summarizes as failed.
+  const shallow = summarizeTransaction(
+    "sig",
+    fakeTx({ ...meta, err: { InstructionError: [0, { Custom: 1 }] } }),
+  );
+  assert.equal(shallow.status, "failed");
+
+  // CLI level via stub: the payload is labeled malformed in both
+  // text and --json modes, with no stack-overflow message.
+  let nested = '"x"';
+  for (let i = 0; i < 20000; i++) nested = `{"a":${nested}}`;
+  const metaJson = JSON.stringify({
+    fee: 5_000,
+    preBalances: [10_000],
+    postBalances: [5_000],
+    preTokenBalances: [],
+    postTokenBalances: [],
+    innerInstructions: [],
+    logMessages: [],
+  });
+  const txJson = JSON.stringify({
+    signatures: ["1".repeat(64)],
+    message: {
+      accountKeys: [
+        {
+          pubkey: "11111111111111111111111111111111",
+          signer: true,
+          writable: true,
+        },
+      ],
+      instructions: [],
+      recentBlockhash: "11111111111111111111111111111111",
+    },
+  });
+  const resultJson =
+    `{"slot":1,"blockTime":1700000000,` +
+    `"meta":{"err":${nested},${metaJson.slice(1, -1)}},` +
+    `"transaction":${txJson}}`;
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => (body += chunk));
+    req.on("end", () => {
+      const parsed = JSON.parse(body);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        `{"jsonrpc":"2.0","id":${JSON.stringify(parsed.id)},"result":${resultJson}}`,
+      );
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const rpc = `http://127.0.0.1:${server.address().port}/`;
+    for (const extra of [[], ["--json"]]) {
+      const result = await runCliAsync("tx", "1".repeat(64), ...extra, "--rpc", rpc);
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, /malformed RPC response/);
+      assert.match(result.stderr, /meta\.err is nested too deeply/);
+      assert.ok(!/Maximum call stack/.test(result.stderr), result.stderr);
+      assert.ok(!/RPC request .* failed/.test(result.stderr), result.stderr);
+    }
+  } finally {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("CLI not-found and signature-mismatch errors never echo the signature", async () => {
+  const signature =
+    "5jNxGpBWKumaA4da83dHUs6eYnNgtDwxcQyVH7BV1cFkGW16dadmxka6v9uRis2FZPm6hhVhXsxub3t8nEBUGkJK";
+  const stub = await startRpcStub(() => ({ result: null }));
+  try {
+    const rpc = `http://127.0.0.1:${stub.port}/`;
+    for (const extra of [[], ["--json"]]) {
+      const result = await runCliAsync("tx", signature, ...extra, "--rpc", rpc);
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, /transaction was not found/);
+      assert.ok(!result.stderr.includes(signature), result.stderr);
+      assert.ok(!result.stdout.includes(signature), result.stdout);
+    }
+  } finally {
+    await stub.close();
+  }
+  // Response-signature mismatch: neither signature is echoed.
+  const mismatched = fakeTx(null);
+  mismatched.transaction.signatures = ["2".repeat(64)];
+  assert.throws(
+    () => summarizeTransaction(signature, mismatched),
+    (error) =>
+      error instanceof MalformedRpcResponseError &&
+      /does not match the requested signature/.test(error.message) &&
+      !error.message.includes(signature) &&
+      !error.message.includes("2".repeat(64)),
+  );
 });

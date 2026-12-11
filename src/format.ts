@@ -375,10 +375,11 @@ export function redactRpcUrl(url: string): string {
  * 2. Encodings through the same pipeline. The base64 forms (standard
  *    and URL-safe alphabets, padded and unpadded, of the UTF-8 and the
  *    UTF-16LE/BE bytes, with and without a byte-order mark), the hex
- *    forms (UTF-8 and UTF-16, with optional separators between hex
- *    digits — space, colon, comma, dot, underscore, hyphen, slash,
- *    pipe, semicolon, brackets — as in `53 45 43` or `53/45/43`, and
- *    `0x53 0x45` byte lists), the base32 and base32hex forms, and the
+ *    forms (UTF-8 and UTF-16, with any non-alphanumeric separator
+ *    between hex digits, as in `53 45 43`, `53/45/43`, or
+ *    `53|45|43`, and `0x53 0x45` byte lists with any
+ *    non-alphanumeric separator between bytes), the base32 and
+ *    base32hex forms, and the
  *    base58 form of every credential component — raw and decoded
  *    spellings — are registered as components themselves, so they
  *    inherit everything below: a percent-encoded base64 password, a
@@ -434,7 +435,20 @@ export function redactRpcUrl(url: string): string {
  *    pass scrubs the reassembled secret, while a lone ESC or bare
  *    `ESC[` keeps the following character for the same reason.
  *
- * 6. Long components are chunked. A component of several thousand
+ * 6. Decoded echoes. Character-encoded spellings of an encoded
+ *    form (the whole `0x` byte list percent-encoded, spelled with
+ *    `\uXXXX`/`\xXX`/HTML entities/quoted-printable/fullwidth) and
+ *    re-encoded forms (`base64(base64(secret))`, `hex(hex(...))`,
+ *    `base64(hex(...))`, `hex(base64(...))`, base32/base58
+ *    combinations) are caught by decoding the text/tokens and
+ *    searching the decoding for needles, instead of registering
+ *    every second-level spelling as a pattern (see
+ *    decodedEchoSpans). Character decoding is followed for up to
+ *    four rounds and token re-encoding for up to three nested
+ *    decoding layers; a contiguous token whose decoding contains
+ *    credential material is scrubbed whole, context included.
+ *
+ * 7. Long components are chunked. A component of several thousand
  *    characters becomes balanced chunks of at most 64 characters,
  *    each its own pattern, so no single regex approaches the engine's
  *    size limit (an unchunked pattern for a ~4,000-character key
@@ -448,22 +462,24 @@ export function redactRpcUrl(url: string): string {
  *    for later components rather than exhausting memory on an
  *    aggregate query string with hundreds of long parameters.
  *
- * Known limits (documented in the README): components under 4
+ * Known limits (documented in the README; these are outside the
+ * covered set and may not be scrubbed): components under 4
  * characters, label-word sub-components, sub-components under 6
  * characters after `-`/`_`, purely numeric sub-components under 6
  * digits, repeated-character sub-components under 8 characters,
  * host labels below the credential-like thresholds (including
  * `xn--` punycode labels and purely numeric labels, which are kept
  * as names/IP parts however long they are), separator-interleaved
- * echoes whose alphanumeric skeleton is under 6 characters or
- * whose separator is itself a letter or digit, base64 with
- * surrounding context in the UTF-16 forms and offset/context forms
- * of base32/base58, triple-or-deeper re-encoding, encoding families
- * not registered above (base85/ascii85, uuencode, punycode, CSS
- * escapes, decimal/binary byte lists, Morse), named HTML entities
- * beyond common punctuation, and transformations that are not
- * encodings at all (reversal, ROT13, encryption, a secret split
- * across separate echoes).
+ * echoes whose alphanumeric skeleton is under 6 characters, whose
+ * separator is itself a letter or digit, or with a separator run
+ * longer than 8 characters between characters, re-encoding deeper
+ * than the decoded-echo bounds above or in a grouped
+ * (hyphen/dot) outer spelling, encoding families not registered
+ * above (base85/ascii85, uuencode, punycode, CSS escapes,
+ * decimal/binary byte lists, Morse), named HTML entities beyond
+ * common punctuation, and transformations that are not encodings
+ * at all (reversal, ROT13, encryption, a secret split across
+ * separate log lines/fields).
  */
 const MIN_CREDENTIAL_COMPONENT = 4;
 
@@ -879,6 +895,22 @@ interface CredentialScrubber {
    * echo still scrubs without compiling more patterns.
    */
   literalNeedles: string[];
+  /**
+   * Hex chunk patterns for the decoded-echo pass: the `0x`
+   * byte-list patterns (also in `patterns`) plus the same chunks
+   * without the `0x` requirement, so text that was
+   * character-decoded first (a percent-encoded `0x` list or
+   * separator-grouped hex, say) can be searched for them.
+   */
+  decodedHexPatterns: RegExp[];
+  /**
+   * Needles for the decoded-echo pass: component/encoded-form
+   * chunks of at least 6 characters, ASCII-uppercased, with label
+   * words and other low-specificity pieces filtered out. A token
+   * in the text whose base64/hex/base32/base58 decoding contains
+   * one of these is a re-encoded echo and is scrubbed whole.
+   */
+  tokenNeedles: string[];
 }
 
 /**
@@ -899,6 +931,7 @@ function credentialPatterns(url: string): CredentialScrubber {
   // label words. Their pieces are registered separately anyway.
   const skeletonSources = new Set<string>();
   const literalNeedles = new Set<string>();
+  const decodedHexPatterns = new Map<string, RegExp>();
   const visited = new Set<string>();
   // Chunk pattern sources by separator + chunk: the same chunk
   // recurs across candidates (raw, decoded, encoded forms of a
@@ -907,16 +940,20 @@ function credentialPatterns(url: string): CredentialScrubber {
   // runs out are cached, so the cache stays bounded by the budget.
   const patternSourceCache = new Map<string, string>();
   let patternSourceTotal = 0;
-  const addPattern = (source: string, length: number) => {
-    if (patterns.has(source)) return;
+  const addPattern = (source: string, length: number): RegExp | null => {
+    const existing = patterns.get(source);
+    if (existing) return existing.regex;
     patternSourceTotal += source.length;
     try {
-      patterns.set(source, { regex: new RegExp(source, "g"), length });
+      const regex = new RegExp(source, "g");
+      patterns.set(source, { regex, length });
+      return regex;
     } catch {
       // Never let pattern construction throw — the SyntaxError text
       // embeds the regex source, which encodes the credential, and
       // printing it would leak the very secret being scrubbed.
       // Chunking keeps sources small; this is belt and braces.
+      return null;
     }
   };
   /**
@@ -1157,28 +1194,51 @@ function credentialPatterns(url: string): CredentialScrubber {
           }
           add(bytes.toString("hex"), {
             encodeDepth: 1,
-            separator: "[\\s:.,_\\-/|;\\[\\]]",
+            // Any non-alphanumeric separator between hex digits
+            // (`53 45`, `53/45`, `53|45`, `53@45`, ...), matching
+            // what the skeleton search already allows for grouped
+            // encodings.
+            separator: "[^A-Za-z0-9]",
           });
           // `0x53 0x45, 0x43` byte lists: the hex pattern with an
-          // optional `0x` before each byte. Registered directly as
-          // chunk patterns (not via add()) so a huge component does
-          // not pay for sub-component splitting of its hex form.
-          // Hex digits match literally (either case), not in every
-          // per-character echo form: a percent-encoded `0x` list is
-          // a documented limit, and the small source keeps these
-          // patterns from eating the pattern budget that the plain
-          // encoded forms need.
+          // optional `0x` before each byte and any
+          // non-alphanumeric separator between digits (`0x53|0x45`,
+          // `0x53/0x45`, `0x53-0x45`, `0x53@0x45`, ...). Registered
+          // directly as chunk patterns (not via add()) so a huge
+          // component does not pay for sub-component splitting of
+          // its hex form. Hex digits match literally (either case)
+          // here; a character-encoded spelling of the whole list
+          // (percent-encoded, `\uXXXX`, HTML entities,
+          // quoted-printable, fullwidth, ...) is caught by the
+          // decoded-echo pass, which character-decodes the text
+          // and searches it with these same patterns. Keeping this
+          // source small keeps these patterns from eating the
+          // pattern budget that the plain encoded forms need.
           if (patternSourceTotal <= MAX_PATTERN_SOURCE) {
             const hex = bytes.toString("hex");
             chunkComponent(hex).forEach((chunk, i) => {
               if (chunk.length < 8) return;
-              addPattern(
-                (i === 0 ? "(?:0[xX])" : "") +
-                  [...chunk]
-                    .map(hexDigitPattern)
-                    .join("(?:(?:[\\s,;:\\[\\](){}]|0[xX])*)"),
-                chunk.length,
-              );
+              const joined = [...chunk]
+                .map(hexDigitPattern)
+                .join("(?:(?:[^A-Za-z0-9]|0[xX])*)");
+              const source = (i === 0 ? "(?:0[xX])" : "") + joined;
+              const regex = addPattern(source, chunk.length);
+              if (regex) decodedHexPatterns.set(source, regex);
+              // The same chunk without the `0x` requirement, for
+              // the decoded-echo pass only: a character-encoded
+              // separator-grouped hex echo (`%35%33%2f%34%35...`)
+              // decodes to grouped hex with no `0x` in it. Not
+              // added to the main patterns — the hex candidate's
+              // per-character pattern already covers the plain
+              // spelling — but its source counts toward the budget.
+              if (!decodedHexPatterns.has(joined)) {
+                patternSourceTotal += joined.length;
+                try {
+                  decodedHexPatterns.set(joined, new RegExp(joined, "g"));
+                } catch {
+                  // See addPattern: never throw while building.
+                }
+              }
             });
           }
         }
@@ -1256,11 +1316,11 @@ function credentialPatterns(url: string): CredentialScrubber {
               const separatorJoin = "(?:[\\s.\\-]*)";
               // Head/tail characters match literally (either case),
               // not in every per-character echo form, for the same
-              // pattern-budget reason as the `0x` patterns above:
-              // the suffix/core candidates carry the full
-              // per-character treatment, so a percent-encoded
-              // context echo still scrubs in bulk and only its
-              // mixed head/tail group can remain (documented).
+              // pattern-budget reason as the `0x` patterns above.
+              // A contiguous context token is scrubbed whole by
+              // the decoded-echo pass anyway; these patterns cover
+              // grouped/wrapped spellings, where a group encoding
+              // only the context itself may remain.
               if (offset > 0 && core.length >= 4) {
                 const s0 = utf8Bytes[0];
                 const headFragments =
@@ -1456,7 +1516,36 @@ function credentialPatterns(url: string): CredentialScrubber {
       ),
     ].sort((a, b) => b.length - a.length),
     literalNeedles: [...literalNeedles].sort((a, b) => b.length - a.length),
+    decodedHexPatterns: [...decodedHexPatterns.values()],
+    // Decoded-echo needles: specific enough that finding one inside
+    // a decoded token (or character-decoded text) means the token
+    // carries credential material. Label words, label-plus-value
+    // chunks, purely numeric pieces, and repeated-character pieces
+    // are excluded — a legitimately decoded token may contain
+    // those by chance; the secret piece itself is registered
+    // separately and still matches.
+    tokenNeedles: [
+      ...new Set(
+        [...needles]
+          .filter(
+            (needle) =>
+              needle.length >= MIN_SKELETON_NEEDLE &&
+              !/^\d+$/.test(needle) &&
+              !/^(.)\1+$/.test(needle) &&
+              !SUBCOMPONENT_STOPWORDS.has(needle.toLowerCase()) &&
+              !SKELETON_LABEL_PREFIXES.some((prefix) =>
+                skeletonizeNeedle(needle).startsWith(prefix),
+              ),
+          )
+          .map(asciiUpper),
+      ),
+    ],
   };
+}
+
+/** Uppercase ASCII letters only, preserving length and other characters. */
+function asciiUpper(text: string): string {
+  return text.replace(/[a-z]/g, (char) => char.toUpperCase());
 }
 
 /**
@@ -1611,7 +1700,9 @@ const MIN_SKELETON_NEEDLE = 6;
 
 /**
  * Widest separator run allowed between two characters of a
- * skeleton match. One separator character is the interleaved form;
+ * skeleton match, counted in characters (code points), not UTF-16
+ * code units: five emoji between two secret characters are a run
+ * of 5, not 10. One separator character is the interleaved form;
  * a few allow `S - E - C` or a stacked combining sequence, while
  * the cap keeps a match from spanning unrelated text that merely
  * contains the secret's characters far apart.
@@ -1675,7 +1766,12 @@ function skeletonNeedleSpans(
   let skeleton = "";
   const spanStart: number[] = [];
   const spanEnd: number[] = [];
+  // Code-point ordinal of the source character behind each skeleton
+  // character, so the separator gap below is measured in characters
+  // (an emoji separator counts once), not UTF-16 code units.
+  const spanOrdinal: number[] = [];
   let index = 0;
+  let ordinal = 0;
   for (const char of text) {
     const code = char.codePointAt(0) ?? 0;
     const piece =
@@ -1687,9 +1783,11 @@ function skeletonNeedleSpans(
     for (let i = 0; i < piece.length; i++) {
       spanStart.push(index);
       spanEnd.push(index + char.length);
+      spanOrdinal.push(ordinal);
     }
     skeleton += piece;
     index += char.length;
+    ordinal++;
   }
   if (skeleton.length < MIN_SKELETON_NEEDLE) return [];
   const present = new Set(skeleton);
@@ -1703,7 +1801,11 @@ function skeletonNeedleSpans(
       from = at + 1;
       let withinGap = true;
       for (let i = 0; i + 1 < needle.length; i++) {
-        if (spanStart[at + i + 1] - spanEnd[at + i] > MAX_SEPARATOR_GAP) {
+        // Separator characters between the two matched characters:
+        // ordinal distance minus the matched character itself. Two
+        // skeleton characters folded from one source character
+        // (a ligature) have distance 0 and no separator between.
+        if (spanOrdinal[at + i + 1] - spanOrdinal[at + i] - 1 > MAX_SEPARATOR_GAP) {
           withinGap = false;
           break;
         }
@@ -1712,6 +1814,553 @@ function skeletonNeedleSpans(
         spans.push([spanStart[at], spanEnd[at + needle.length - 1]]);
       }
     }
+  }
+  return spans;
+}
+
+/**
+ * Decoded-echo pass. Two echo families cannot be caught by the
+ * per-character patterns without exploding the pattern budget:
+ *
+ * 1. A character-encoded spelling of an encoded form — the whole
+ *    `0x53, 0x45, ...` byte list percent-encoded, spelled with
+ *    JSON `\uXXXX` / `\xXX` / octal escapes, HTML entities,
+ *    quoted-printable `=XX`, or fullwidth characters. The
+ *    per-character pattern for the hex form requires the hex
+ *    digits (in some echoed form) to be adjacent modulo
+ *    separators, but here the `0x` prefixes and separators are
+ *    encoded too, so nothing matches and the list leaks whole.
+ * 2. A re-encoded encoded form — `base64(base64(secret))`,
+ *    `hex(hex(secret))`, `base64(hex(secret))`,
+ *    `hex(base64(secret))`, and the base32/base58 combinations.
+ *    Registering every second-level encoding as a pattern would
+ *    multiply the pattern set; decoding candidate tokens in the
+ *    text and checking whether the decoding contains a registered
+ *    needle (the secret or one of its single-encoded forms) is
+ *    cheaper and covers surrounding context for free
+ *    (`base64("xx" + base64(secret))` decodes to text containing
+ *    the inner encoding).
+ *
+ * The pass therefore character-decodes the text (percent, `%u`,
+ * `\u`/`\x`/octal/short escapes, HTML entities, quoted-printable,
+ * NFKC/fullwidth — repeatedly, so double percent-encoding also
+ * resolves), searches each decoded level for needles and hex
+ * chunk patterns with spans mapped back to the original text,
+ * and token-decodes base64/hex/base32/base58 tokens (contiguous
+ * spellings, plus separator-grouped and `0x` hex) recursively up
+ * to a bounded number of layers. A token is replaced whole only
+ * when a decoding actually contains credential material, so
+ * ordinary base64 program data and program IDs in logs survive.
+ * Work is budgeted (text size, token count, decoded bytes,
+ * needle-automaton size); past a budget the pass stops and the
+ * pattern/skeleton/literal searches still scrub the plain echo.
+ */
+
+const MAX_DECODED_ECHO_TEXT = 1024 * 1024;
+const MAX_CHAR_DECODE_ROUNDS = 4;
+const MAX_TOKEN_DECODE_LAYERS = 3;
+const MAX_DECODED_TOKENS = 8192;
+const MAX_DECODED_BYTES = 2 * 1024 * 1024;
+const MAX_NEEDLE_AUTOMATON_CHARS = 4 * 1024 * 1024;
+
+/** Named HTML entities by name, for the character decoder. */
+const HTML_ENTITY_BY_NAME = new Map(
+  Object.entries(HTML_NAMED_ENTITIES).map(([char, entity]) => [
+    entity.slice(1, -1),
+    char,
+  ]),
+);
+const HTML_ENTITY_NAMES = [...HTML_ENTITY_BY_NAME.keys()].sort(
+  (a, b) => b.length - a.length,
+);
+
+interface CharDecodedText {
+  text: string;
+  /** Original span behind each output code unit. */
+  start: number[];
+  end: number[];
+  changed: boolean;
+}
+
+/**
+ * Decode character-level encodings in `input` one round:
+ * percent-escapes (byte-wise, so ASCII spellings resolve exactly),
+ * `%uXXXX`, JSON `\uXXXX`/`\u{XXXX}` and short escapes, `\xXX`,
+ * octal byte escapes, HTML numeric and common named entities
+ * (semicolon optional), quoted-printable `=XX` and soft breaks,
+ * and NFKC normalization (fullwidth and other compatibility
+ * forms). Mixed spellings decode in the same round. The index
+ * map lets a match in the decoded text replace exactly the
+ * encoded span in the original.
+ */
+function decodeCharEncodings(input: string): CharDecodedText {
+  let text = "";
+  const start: number[] = [];
+  const end: number[] = [];
+  let changed = false;
+  const emit = (piece: string, from: number, to: number) => {
+    text += piece;
+    for (let i = 0; i < piece.length; i++) {
+      start.push(from);
+      end.push(to);
+    }
+  };
+  const shortEscapes: Record<string, string> = {
+    n: "\n", r: "\r", t: "\t", b: "\b", f: "\f",
+    "/": "/", '"': '"', "\\": "\\",
+  };
+  let i = 0;
+  while (i < input.length) {
+    const char = input[i];
+    // Quoted-printable soft line break.
+    if (char === "=" && (input.startsWith("=\r\n", i) || input.startsWith("=\n", i))) {
+      changed = true;
+      i += input[i + 1] === "\r" ? 3 : 2;
+      continue;
+    }
+    let piece: string | null = null;
+    let consumed = 0;
+    let match: RegExpExecArray | null;
+    if (char === "%") {
+      if ((match = /^%[uU]([0-9A-Fa-f]{4})/.exec(input.slice(i, i + 6)))) {
+        piece = String.fromCharCode(parseInt(match[1], 16));
+        consumed = 6;
+      } else if ((match = /^%([0-9A-Fa-f]{2})/.exec(input.slice(i, i + 3)))) {
+        piece = String.fromCharCode(parseInt(match[1], 16));
+        consumed = 3;
+      }
+    } else if (char === "\\") {
+      const rest = input.slice(i, i + 10);
+      if ((match = /^\\[uU]\{([0-9A-Fa-f]{1,6})\}/.exec(rest))) {
+        const code = parseInt(match[1], 16);
+        if (code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff)) {
+          piece = String.fromCodePoint(code);
+          consumed = match[0].length;
+        }
+      } else if ((match = /^\\[uU]([0-9A-Fa-f]{4})/.exec(rest))) {
+        piece = String.fromCharCode(parseInt(match[1], 16));
+        consumed = 6;
+      } else if ((match = /^\\[xX]([0-9A-Fa-f]{2})/.exec(rest))) {
+        piece = String.fromCharCode(parseInt(match[1], 16));
+        consumed = 4;
+      } else if ((match = /^\\([0-7]{3})/.exec(rest))) {
+        piece = String.fromCharCode(parseInt(match[1], 8) & 0xff);
+        consumed = 4;
+      } else if (i + 1 < input.length && input[i + 1] in shortEscapes) {
+        piece = shortEscapes[input[i + 1]];
+        consumed = 2;
+      }
+    } else if (char === "&") {
+      const rest = input.slice(i, i + 12);
+      if ((match = /^&#([0-9]+);?/.exec(rest))) {
+        const code = parseInt(match[1], 10);
+        if (code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff)) {
+          piece = String.fromCodePoint(code);
+          consumed = match[0].length;
+        }
+      } else if ((match = /^&#[xX]([0-9A-Fa-f]+);?/.exec(rest))) {
+        const code = parseInt(match[1], 16);
+        if (code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff)) {
+          piece = String.fromCodePoint(code);
+          consumed = match[0].length;
+        }
+      } else {
+        // Named entity, semicolon optional when the next character
+        // cannot extend the name (`&comma0x45`).
+        for (const name of HTML_ENTITY_NAMES) {
+          if (!input.startsWith(`&${name}`, i)) continue;
+          const after = input[i + 1 + name.length];
+          if (after === ";") {
+            piece = HTML_ENTITY_BY_NAME.get(name) ?? null;
+            consumed = name.length + 2;
+          } else if (after === undefined || !/[A-Za-z]/.test(after)) {
+            piece = HTML_ENTITY_BY_NAME.get(name) ?? null;
+            consumed = name.length + 1;
+          }
+          if (piece !== null) break;
+        }
+      }
+    } else if (char === "=") {
+      if ((match = /^=([0-9A-Fa-f]{2})/.exec(input.slice(i, i + 3)))) {
+        piece = String.fromCharCode(parseInt(match[1], 16));
+        consumed = 3;
+      }
+    }
+    if (piece !== null) {
+      emit(piece, i, i + consumed);
+      changed = true;
+      i += consumed;
+      continue;
+    }
+    const code = input.codePointAt(i) ?? 0;
+    const raw = String.fromCodePoint(code);
+    const normalized = code < 128 ? raw : raw.normalize("NFKC");
+    if (normalized !== raw) changed = true;
+    emit(normalized, i, i + raw.length);
+    i += raw.length;
+  }
+  return { text, start, end, changed };
+}
+
+/** Aho-Corasick automaton over the decoded-echo needles. */
+interface NeedleAutomaton {
+  next: Array<Map<string, number>>;
+  fail: number[];
+  /** Longest needle ending at this state (via failure links too). */
+  out: number[];
+}
+
+function buildNeedleAutomaton(needles: readonly string[]): NeedleAutomaton | null {
+  if (needles.length === 0) return null;
+  let total = 0;
+  for (const needle of needles) total += needle.length;
+  if (total > MAX_NEEDLE_AUTOMATON_CHARS) return null;
+  const next: Array<Map<string, number>> = [new Map()];
+  const fail: number[] = [0];
+  const out: number[] = [0];
+  for (const needle of needles) {
+    let state = 0;
+    for (let i = 0; i < needle.length; i++) {
+      const char = needle[i];
+      let target = next[state].get(char);
+      if (target === undefined) {
+        target = next.length;
+        next[state].set(char, target);
+        next.push(new Map());
+        fail.push(0);
+        out.push(0);
+      }
+      state = target;
+    }
+    out[state] = Math.max(out[state], needle.length);
+  }
+  const queue: number[] = [];
+  for (const target of next[0].values()) queue.push(target);
+  for (let head = 0; head < queue.length; head++) {
+    const state = queue[head];
+    out[state] = Math.max(out[state], out[fail[state]]);
+    for (const [char, target] of next[state]) {
+      let fallback = fail[state];
+      while (fallback !== 0 && !next[fallback].has(char)) {
+        fallback = fail[fallback];
+      }
+      fail[target] = next[fallback].get(char) ?? 0;
+      queue.push(target);
+    }
+  }
+  return { next, fail, out };
+}
+
+/** Spans of needle matches in `text` (ASCII case-insensitive). */
+function automatonSpans(
+  automaton: NeedleAutomaton,
+  text: string,
+): Array<[number, number]> {
+  const upper = asciiUpper(text);
+  const spans: Array<[number, number]> = [];
+  let state = 0;
+  for (let i = 0; i < upper.length; i++) {
+    const char = upper[i];
+    while (state !== 0 && !automaton.next[state].has(char)) {
+      state = automaton.fail[state];
+    }
+    state = automaton.next[state].get(char) ?? 0;
+    const length = automaton.out[state];
+    if (length > 0) spans.push([i - length + 1, i + 1]);
+  }
+  return spans;
+}
+
+function automatonContains(automaton: NeedleAutomaton, text: string): boolean {
+  const upper = asciiUpper(text);
+  let state = 0;
+  for (let i = 0; i < upper.length; i++) {
+    const char = upper[i];
+    while (state !== 0 && !automaton.next[state].has(char)) {
+      state = automaton.fail[state];
+    }
+    state = automaton.next[state].get(char) ?? 0;
+    if (automaton.out[state] > 0) return true;
+  }
+  return false;
+}
+
+/** Decode a base32/base32hex token core, or return null. */
+function decodeBase32Token(core: string, alphabet: string): Buffer | null {
+  let bits = 0;
+  let value = 0;
+  const bytes: number[] = [];
+  for (const char of core) {
+    const index = alphabet.indexOf(char);
+    if (index === -1) return null;
+    value = (value << 5) | index;
+    bits += 5;
+    if (bits >= 8) {
+      bits -= 8;
+      bytes.push((value >>> bits) & 0xff);
+      value &= (1 << bits) - 1;
+    }
+  }
+  return Buffer.from(bytes);
+}
+
+/**
+ * Text interpretations of decoded bytes: latin1 (ASCII bytes
+ * preserved exactly, which is what needle search needs) plus
+ * UTF-16LE/BE. The UTF-16 forms matter for
+ * `base64(utf16("Bearer " + secret))`, whose latin1 form
+ * interleaves NULs between the secret's characters, so the needle
+ * only appears when the bytes are read as UTF-16 text.
+ */
+function byteDecodings(bytes: Buffer): string[] {
+  const decodings = [bytes.toString("latin1")];
+  if (bytes.length >= 8 && bytes.length % 2 === 0) {
+    decodings.push(bytes.toString("utf16le"));
+    const swapped = Buffer.alloc(bytes.length);
+    for (let i = 0; i + 1 < bytes.length; i += 2) {
+      swapped[i] = bytes[i + 1];
+      swapped[i + 1] = bytes[i];
+    }
+    decodings.push(swapped.toString("utf16le"));
+  }
+  return [...new Set(decodings)];
+}
+
+/**
+ * Plausible decodings of one contiguous token. A decoding is only
+ * offered when re-encoding it reproduces the token, so ordinary
+ * words and program IDs rarely produce candidate content at all.
+ */
+function tokenDecodings(token: string): string[] {
+  const decodings: string[] = [];
+  const seen = new Set<string>();
+  const push = (bytes: Buffer | null) => {
+    if (!bytes || bytes.length < 4) return;
+    for (const text of byteDecodings(bytes)) {
+      if (!seen.has(text)) {
+        seen.add(text);
+        decodings.push(text);
+      }
+    }
+  };
+  if (/^[0-9A-Fa-f]+$/.test(token) && token.length % 2 === 0) {
+    push(Buffer.from(token, "hex"));
+  }
+  if (/^[A-Za-z0-9+/_-]+={0,2}$/.test(token)) {
+    const core = token.replace(/=+$/, "");
+    if (core.length % 4 !== 1) {
+      const standard = core.replace(/-/g, "+").replace(/_/g, "/");
+      const bytes = Buffer.from(standard, "base64");
+      if (bytes.toString("base64").replace(/=+$/, "") === standard) {
+        push(bytes);
+      }
+    }
+  }
+  const base32Core = token.replace(/=+$/, "").toUpperCase();
+  for (const alphabet of [
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567",
+    "0123456789ABCDEFGHIJKLMNOPQRSTUV",
+  ]) {
+    if (![...base32Core].every((char) => alphabet.includes(char))) continue;
+    const bytes = decodeBase32Token(base32Core, alphabet);
+    if (
+      bytes &&
+      encodeBase32(bytes, alphabet).replace(/=+$/, "") === base32Core
+    ) {
+      push(bytes);
+    }
+  }
+  if (/^[1-9A-HJ-NP-Za-km-z]+$/.test(token) && token.length <= 4096) {
+    const bytes = decodeBase58(token);
+    if (bytes && encodeBase58(Buffer.from(bytes)) === token) {
+      push(Buffer.from(bytes));
+    }
+  }
+  return decodings;
+}
+
+/** Mostly printable ASCII: an inner encoding layer looks like this. */
+function isMostlyPrintableAscii(text: string): boolean {
+  if (text.length === 0) return false;
+  let printable = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if ((code >= 0x20 && code <= 0x7e) || code === 0x09 || code === 0x0a || code === 0x0d) {
+      printable++;
+    }
+  }
+  return printable / text.length >= 0.9;
+}
+
+/**
+ * Spans of `text` that are decoded echoes of credential material:
+ * character-encoded spellings of the secret/its encoded forms
+ * (found by searching character-decoded levels) and tokens whose
+ * base64/hex/base32/base58 decoding — recursively, up to
+ * MAX_TOKEN_DECODE_LAYERS layers — contains a needle or a hex
+ * byte list. See the decoded-echo pass comment above.
+ */
+function decodedEchoSpans(
+  text: string,
+  automaton: NeedleAutomaton | null,
+  decodedHexPatterns: readonly RegExp[],
+): Array<[number, number]> {
+  if ((!automaton && decodedHexPatterns.length === 0) || text.length === 0) {
+    return [];
+  }
+  if (text.length > MAX_DECODED_ECHO_TEXT) return [];
+  const spans: Array<[number, number]> = [];
+  const budget = { tokens: 0, decodedChars: 0 };
+  const budgetLeft = () =>
+    budget.tokens <= MAX_DECODED_TOKENS &&
+    budget.decodedChars <= MAX_DECODED_BYTES;
+
+  const hexPatternSpans = (content: string): Array<[number, number]> => {
+    const found: Array<[number, number]> = [];
+    for (const pattern of decodedHexPatterns) {
+      pattern.lastIndex = 0;
+      let match: RegExpExecArray | null;
+      while ((match = pattern.exec(content)) !== null) {
+        if (match[0].length === 0) {
+          pattern.lastIndex++;
+          continue;
+        }
+        found.push([match.index, match.index + match[0].length]);
+        pattern.lastIndex = match.index + 1;
+      }
+    }
+    return found;
+  };
+  const hexPatternContains = (content: string): boolean => {
+    // The plain contiguous hex form is a needle and is caught by
+    // the automaton; the patterns are needed for `0x` lists and
+    // separator-grouped hex, both of which contain a separator.
+    if (!/0[xX]|[0-9A-Fa-f]{2}[^A-Za-z0-9]/.test(content)) return false;
+    for (const pattern of decodedHexPatterns) {
+      pattern.lastIndex = 0;
+      if (pattern.test(content)) return true;
+    }
+    return false;
+  };
+  const contentContainsSecret = (content: string, tokenLayer: number): boolean => {
+    if (automaton && automatonContains(automaton, content)) return true;
+    if (hexPatternContains(content)) return true;
+    // Deeper decoding only makes sense for printable inner layers;
+    // binary program data that happens to decode from a token is
+    // not an encoding of an encoding.
+    if (!isMostlyPrintableAscii(content)) return false;
+    let current = content;
+    for (let round = 0; round < MAX_CHAR_DECODE_ROUNDS; round++) {
+      const decoded = decodeCharEncodings(current);
+      if (!decoded.changed) break;
+      current = decoded.text;
+      if (automaton && automatonContains(automaton, current)) return true;
+      if (hexPatternContains(current)) return true;
+      if (
+        tokenLayer < MAX_TOKEN_DECODE_LAYERS &&
+        tokenScanContains(current, tokenLayer)
+      ) {
+        return true;
+      }
+    }
+    return (
+      tokenLayer < MAX_TOKEN_DECODE_LAYERS &&
+      tokenScanContains(content, tokenLayer)
+    );
+  };
+  const scanTokens = (
+    content: string,
+    visit: (start: number, end: number, decodings: string[]) => boolean,
+  ): boolean => {
+    const visited = new Set<string>();
+    const consider = (start: number, end: number, decodings: string[]) => {
+      const key = `${start}:${end}`;
+      if (visited.has(key) || decodings.length === 0) return false;
+      visited.add(key);
+      budget.tokens++;
+      for (const decoding of decodings) budget.decodedChars += decoding.length;
+      if (!budgetLeft()) return false;
+      return visit(start, end, decodings);
+    };
+    // Contiguous tokens: base64/base32/base58/hex spellings.
+    // Padding: up to 2 for base64, up to 6 for base32.
+    const tokenPattern = /[A-Za-z0-9+/_-]{8,}={0,6}/g;
+    let match: RegExpExecArray | null;
+    while ((match = tokenPattern.exec(content)) !== null) {
+      if (!budgetLeft()) return false;
+      if (match[0].length > 65536) continue;
+      if (
+        consider(match.index, match.index + match[0].length, tokenDecodings(match[0]))
+      ) {
+        return true;
+      }
+    }
+    // Separator-grouped and `0x` hex byte lists as an outer layer
+    // (`0x35, 0x33, ...` encoding an inner encoding's text).
+    const hexListPattern =
+      /(?:0[xX][0-9A-Fa-f]{2}(?:[^A-Za-z0-9]+0[xX][0-9A-Fa-f]{2})+)|(?:[0-9A-Fa-f]{2}(?:[^A-Za-z0-9]+[0-9A-Fa-f]{2}){3,})/g;
+    while ((match = hexListPattern.exec(content)) !== null) {
+      if (!budgetLeft()) return false;
+      if (match[0].length > 65536) continue;
+      const pairs = match[0].match(/[0-9A-Fa-f]{2}/g) ?? [];
+      if (pairs.length < 4) continue;
+      const decodings = byteDecodings(Buffer.from(pairs.join(""), "hex"));
+      if (consider(match.index, match.index + match[0].length, decodings)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const tokenScanContains = (content: string, tokenLayer: number): boolean =>
+    scanTokens(content, (_start, _end, decodings) =>
+      decodings.some((decoding) =>
+        contentContainsSecret(decoding, tokenLayer + 1),
+      ),
+    );
+
+  type IndexMap = { start: number[]; end: number[] } | null;
+  const mapSpan = (map: IndexMap, a: number, b: number): [number, number] =>
+    map ? [map.start[a], map.end[b - 1]] : [a, b];
+  const searchLevel = (content: string, map: IndexMap, hexPatterns: boolean) => {
+    if (automaton) {
+      for (const [a, b] of automatonSpans(automaton, content)) {
+        spans.push(mapSpan(map, a, b));
+      }
+    }
+    if (hexPatterns) {
+      for (const [a, b] of hexPatternSpans(content)) {
+        spans.push(mapSpan(map, a, b));
+      }
+    }
+    scanTokens(content, (start, end, decodings) => {
+      if (
+        decodings.some((decoding) => contentContainsSecret(decoding, 1))
+      ) {
+        spans.push(mapSpan(map, start, end));
+      }
+      return false;
+    });
+  };
+
+  // Original level: needle and token search (the main patterns
+  // already cover plain hex/`0x` spellings here).
+  searchLevel(text, null, false);
+  // Character-decoded levels, spans mapped back to the original.
+  let current = text;
+  let map: IndexMap = null;
+  for (let round = 0; round < MAX_CHAR_DECODE_ROUNDS; round++) {
+    const decoded = decodeCharEncodings(current);
+    if (!decoded.changed) break;
+    const composed: IndexMap = map
+      ? {
+          start: decoded.start.map((at) => (map as { start: number[] }).start[at]),
+          end: decoded.end.map((at) => (map as { end: number[] }).end[at - 1]),
+        }
+      : { start: decoded.start, end: decoded.end };
+    searchLevel(decoded.text, composed, true);
+    current = decoded.text;
+    map = composed;
+    if (!budgetLeft()) break;
   }
   return spans;
 }
@@ -1742,9 +2391,24 @@ const REDACTED_URL_PLACEHOLDER = "\ue000redacted-url\ue001";
  * the sanitized text.
  */
 export function createRpcRedactor(url: string): (text: string) => string {
-  const { patterns, needles, skeletonNeedles, literalNeedles } = url
+  const {
+    patterns,
+    needles,
+    skeletonNeedles,
+    literalNeedles,
+    decodedHexPatterns,
+    tokenNeedles,
+  } = url
     ? credentialPatterns(url)
-    : { patterns: [], needles: [], skeletonNeedles: [], literalNeedles: [] };
+    : {
+        patterns: [],
+        needles: [],
+        skeletonNeedles: [],
+        literalNeedles: [],
+        decodedHexPatterns: [],
+        tokenNeedles: [],
+      };
+  const needleAutomaton = buildNeedleAutomaton(tokenNeedles);
   const foldedNeedles = [...new Set(needles.map((n) => foldNeedle(n, true)))];
   const foldedLiteralNeedles = [
     ...new Set(literalNeedles.map((n) => foldNeedle(n, false))),
@@ -1787,6 +2451,11 @@ export function createRpcRedactor(url: string): (text: string) => string {
       // combining-mark/private-use separators, grouped encodings)
       // share the secret's skeleton; see skeletonNeedleSpans.
       ...skeletonNeedleSpans(result, skeletonNeedles),
+      // Character-encoded spellings of encoded forms (a
+      // percent-encoded `0x` byte list) and re-encoded forms
+      // (`base64(base64(secret))` and friends); see
+      // decodedEchoSpans.
+      ...decodedEchoSpans(result, needleAutomaton, decodedHexPatterns),
     ];
     for (const pattern of patterns) {
       pattern.regex.lastIndex = 0;

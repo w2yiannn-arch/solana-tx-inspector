@@ -42,9 +42,13 @@ public mainnet RPC endpoint.
   or provider (including endpoints with userinfo,
   `https://user:pass@host`, which is sent as an `Authorization: Basic`
   header), and friendly validation errors with non-zero exit codes for
-  malformed signatures/addresses (error messages never echo the
-  supplied signature, address, command, or option back, in case a
-  credential was pasted in the wrong place). Options may appear
+  malformed signatures/addresses (the CLI's own error messages —
+  validation,
+  unknown command/option, transaction not found, response-signature
+  mismatch — never echo the supplied signature, address, command, or
+  option back, in case a credential was pasted in the wrong place;
+  a successful summary, and the not-found account summary, print the
+  target as requested). Options may appear
   before or after the command, and `--rpc=<url>` is accepted too.
 - **30-second timeout** on each RPC request, so a hung endpoint cannot hang
   the CLI, and no automatic retry on HTTP 429 — a rate-limited endpoint
@@ -97,12 +101,32 @@ public mainnet RPC endpoint.
   including percent-encoded, form-decoded, MIME line-wrapped, and
   hyphen/dot-grouped spellings, and with surrounding context at any
   prefix alignment — `base64("xx" + key)`, `base64("Bearer " +
-  key)`, a JSON wrapper; groups encoding only the context itself
-  may remain, like the word Bearer in plain text), hex (UTF-8 and
-  UTF-16, with optional separators between hex digits — space,
-  colon, comma, dot, underscore, hyphen, slash, pipe, semicolon,
-  brackets — as in `53 45 43` or `53/45/43`, and `0x53 0x45` byte
-  lists), base32 and base32hex, and base58. Credential-like
+  key)`, a JSON wrapper, including the UTF-16 forms as a
+  contiguous token; a contiguous
+  context token is scrubbed whole, context included, while in a
+  grouped/wrapped spelling of the UTF-8 form the secret-bearing
+  groups scrub and a group encoding only the context itself
+  may remain), hex (UTF-8 and
+  UTF-16, with any non-alphanumeric separator between hex digits,
+  as in `53 45 43`, `53/45/43`, or `53|45|43`, and `0x53 0x45` byte
+  lists with any non-alphanumeric separator between bytes —
+  `0x53|0x45`, `0x53/0x45`, `0x53-0x45`, `0x53@0x45`, ...),
+  base32 and base32hex (including contiguous offset/context
+  forms), and
+  base58 (including contiguous offset/context forms). A character-encoded
+  spelling of an encoded form is scrubbed too: the whole `0x`
+  byte list (prefixes and separators included) percent-encoded,
+  spelled with JSON `\uXXXX`, `\xXX`, or octal escapes, HTML
+  entities, quoted-printable `=XX`, or fullwidth characters, or
+  mixed between those spellings. So is a re-encoded encoded form:
+  `base64(base64(key))`, `hex(hex(key))`, `base64(hex(key))`,
+  `hex(base64(key))`, and the base32/base58 combinations, with
+  surrounding context in the outer layer — candidate tokens in the
+  text are decoded and scrubbed whole when a decoding contains
+  credential material (ordinary base64 program data that does not
+  decode to a credential is left alone). Character decoding is
+  followed for up to four rounds and token re-encoding for up to
+  three nested decoding layers. Credential-like
   host labels are recognized with hyphens/underscores in them
   (`abcd1234-efgh5678.example.com`), not only as bare alphanumeric
   labels. Very long components (several thousand characters) and
@@ -112,7 +136,9 @@ public mainnet RPC endpoint.
   crash or dump a regex that encodes the key.
   Redaction covers components of at least 4 characters; it is a
   safety net for terminal output and logs, not a substitute for
-  keeping keys secret. Known limits: components under 4 characters,
+  keeping keys secret. Known limits — the following are outside
+  the covered set and may not be scrubbed: components under 4
+  characters,
   label words arising as sub-components (`json` in `SECRET.json` is
   vocabulary, not a credential), sub-components under 6 characters
   after `-`/`_`, purely numeric sub-components under 6 digits, and
@@ -124,22 +150,28 @@ public mainnet RPC endpoint.
   a punycode subdomain or a long numeric label is not redacted),
   separator-interleaved echoes whose alphanumeric skeleton is under
   6 characters, whose separator is itself a letter or digit, or
-  with a separator run longer than 8 characters between characters,
-  base64 with surrounding context in the UTF-16 forms and
-  offset/context forms of base32/base58, the percent-encoded
-  spelling of the mixed head/tail group of a context base64 or of a
-  `0x` byte list (the bulk still scrubs), triple-or-deeper
-  re-encoding, encoding families not listed above (base85/ascii85,
+  with a separator run longer than 8 characters between characters
+  (counted in characters/code points, so 8 emoji count as 8, not
+  16 UTF-16 code units),
+  re-encoding deeper than the decoding bounds above (more than
+  four character-decoding rounds or three nested token-decoding
+  layers), a grouped (hyphen/dot) outer spelling of a re-encoded
+  form, grouped offset/context forms of base32/base58, a grouped
+  UTF-16 context base64, encoding families not listed above
+  (base85/ascii85,
   uuencode, punycode, CSS escapes, decimal/binary byte lists,
   Morse code), named HTML entities beyond common punctuation
   (numeric entities are covered), and transformations that are not
   encodings at all (reversal, ROT13, encryption, a secret split
-  across separate echoes) are not scrubbed. Past a total pattern
+  across separate log lines or fields, so no single text contains
+  it whole). Past a total pattern
   budget (pathological aggregate URLs), later components fall back
   to literal-only matching: the plain echo still scrubs, exotic
   re-encodings of those components may not; the skeleton search
   likewise skips a pass whose needle count × text length exceeds
-  its work budget (a huge component in a huge text).
+  its work budget (a huge component in a huge text), and the
+  decoded-echo pass likewise stops past its text/token budgets
+  (the plain echo still scrubs via the patterns).
 - **Malformed RPC payloads are reported as such**, not printed or
   mislabeled as request failures: non-JSON bodies, schema mismatches,
   out-of-range numeric fields (float/negative lamports, fee, balances,
@@ -161,7 +193,10 @@ public mainnet RPC endpoint.
   (`""`) is a failed transaction, never a success; `meta.err` values
   that are not a string, object, or null (`0`, `false`) do not match
   the web3.js response schema and are rejected as a malformed RPC
-  response before summarizing.
+  response before summarizing, and a `meta.err` nested deeper than
+  100 levels or larger than 10,000 nodes is likewise malformed
+  (real error objects are a few levels deep), never a
+  stack-overflow crash mislabeled as a request failure.
   Token UI amounts are computed exactly from the raw amount and
   decimals, so a missing `uiAmountString` still displays the exact
   value.
@@ -345,12 +380,16 @@ components and sub-components echoed by RPC errors, re-encoded base64,
 credential-like host labels including hyphen/underscore forms, exotic
 encodings, NFKC compatibility variants, escape/format- and
 separator-interleaved secrets, BOM and context/offset base64,
-grouped encodings and `0x` byte lists, periodic and very long
+grouped encodings and `0x` byte lists with any separator,
+character-encoded `0x` byte lists, double re-encoding
+(base64/hex/base32/base58 combinations), periodic and very long
 components, aggregate query strings), scrubbing
 of successful output (logs and `meta.err`, ANSI/OSC-8 and
 invisible/format-character stripping), `meta: null`
 handling, exact token UI amounts, mint and owner changes, malformed RPC
-payloads, userinfo/Basic-auth endpoints, not-found behavior, the RPC
+payloads (including a deeply nested `meta.err`), userinfo/Basic-auth
+endpoints, not-found behavior (without echoing the supplied
+signature), the RPC
 timeout, CLI argument parsing, and the library entry point.
 Several tests run against a local stub JSON-RPC server; no network or API
 key is needed.
