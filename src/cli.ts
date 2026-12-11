@@ -11,6 +11,7 @@ import {
 import { describeProgram } from "./programs";
 import {
   DEFAULT_RPC_URL,
+  MalformedRpcResponseError,
   createConnection,
   fetchAccountSummary,
   fetchTransactionSummary,
@@ -35,16 +36,21 @@ Commands:
 
 Options (may appear before or after the command):
   --rpc <url>          JSON-RPC endpoint (default: ${DEFAULT_RPC_URL})
+                       Userinfo (https://user:pass@host) is sent as an
+                       Authorization: Basic header.
   --rpc=<url>          Same, in --option=value form.
   --json               Print machine-readable JSON instead of text.
                        Program logs are not truncated in JSON output.
+                       --help always prints plain text, even with --json.
   -h, --help           Show this help.
 
 Exit codes:
   0  Inspection succeeded — including a transaction whose own status is
-     "failed" (the summary was produced; the transaction failed on-chain).
+     "failed" or "unknown" (the summary was produced either way).
   1  Usage error, transaction/account not found, or RPC failure.
      Errors go to stderr; with --json they are a {"error": "..."} object.
+     Exception: a not-found account prints its summary (exists: false)
+     to stdout — as JSON with --json — and still exits 1.
 
 Examples:
   solana-tx-inspector tx <signature>
@@ -254,8 +260,17 @@ async function main(): Promise<void> {
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
+    const scrubbed = redactRpcUrlInText(message, options.rpcUrl);
+    if (error instanceof MalformedRpcResponseError) {
+      // The RPC answered; its payload was malformed. Say so, instead of
+      // claiming the request failed.
+      fail(
+        `malformed RPC response from ${redactRpcUrl(options.rpcUrl)}: ${scrubbed}`,
+        options.json,
+      );
+    }
     fail(
-      `RPC request via ${redactRpcUrl(options.rpcUrl)} failed: ${redactRpcUrlInText(message, options.rpcUrl)}`,
+      `RPC request via ${redactRpcUrl(options.rpcUrl)} failed: ${scrubbed}`,
       options.json,
     );
   }

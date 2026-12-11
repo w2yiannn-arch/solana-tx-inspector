@@ -14,8 +14,9 @@ export const KNOWN_PROGRAMS: Readonly<Record<string, string>> = {
   Stake11111111111111111111111111111111111111: "Stake Program",
   Vote111111111111111111111111111111111111111: "Vote Program",
   Config1111111111111111111111111111111111111: "Config Program",
-  // BPFLoader2 is the legacy, non-upgradeable loader; only
+  // The BPF loaders: v1 and v2 are legacy, non-upgradeable loaders; only
   // BPFLoaderUpgradeab1e supports upgrading deployed programs.
+  BPFLoader1111111111111111111111111111111111: "BPF Loader v1 (legacy)",
   BPFLoader2111111111111111111111111111111111: "BPF Loader v2 (legacy)",
   BPFLoaderUpgradeab1e11111111111111111111111: "BPF Loader (Upgradeable)",
   // Owner of the sysvar accounts (e.g. SysvarRent111..., SysvarC1ock111...),

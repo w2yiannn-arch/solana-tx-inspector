@@ -109,7 +109,12 @@ export function formatDelta(lamports: number): string {
  */
 export function formatBlockTime(blockTime: number | null | undefined): string {
   if (blockTime === null || blockTime === undefined) return "unavailable";
-  const iso = new Date(blockTime * 1000).toISOString(); // ...T...(.sss)Z
+  // A malformed RPC value (NaN, or beyond the representable Date range)
+  // is reported as unavailable instead of throwing a RangeError.
+  if (!Number.isFinite(blockTime)) return "unavailable";
+  const parsedDate = new Date(blockTime * 1000);
+  if (Number.isNaN(parsedDate.getTime())) return "unavailable";
+  const iso = parsedDate.toISOString(); // ...T...(.sss)Z
   const [date, time] = iso.replace("Z", "").split("T");
   const [clock, fraction = ""] = time.split(".");
   const trimmed = fraction.replace(/0+$/, "");
@@ -123,8 +128,8 @@ export function formatBlockTime(blockTime: number | null | undefined): string {
  * logs, or bug reports. Only scheme, host, and port are kept, so the
  * endpoint stays identifiable without exposing any credential material.
  * Unparseable values are reduced the same way (scheme + host when they can
- * be recognized, otherwise just the first segment), so a malformed
- * key-bearing value still cannot leak its path or query.
+ * be recognized); a value with no recognizable host at all — which may be
+ * a bare API key pasted by mistake — is never echoed back.
  */
 export function redactRpcUrl(url: string): string {
   try {
@@ -137,14 +142,78 @@ export function redactRpcUrl(url: string): string {
       const host = schemeAndAuthority[2].split("@").pop();
       return `${schemeAndAuthority[1]}://${host}/`;
     }
-    return url.split(/[/?#]/, 1)[0];
+    // No scheme: only echo the first segment when it actually looks like
+    // a host (dotted name or localhost, optional port). Anything else
+    // could be a bare credential token and must not be printed.
+    const firstSegment = url.split(/[/?#]/, 1)[0];
+    if (/^(localhost|[a-z0-9-]+(\.[a-z0-9-]+)+)(:\d+)?$/i.test(firstSegment)) {
+      return firstSegment;
+    }
+    return "<redacted>";
   }
 }
 
 /**
- * Replace every occurrence of `url` (and of its path or query string on
- * their own) inside `text` with the redacted form. RPC/fetch error
- * messages sometimes embed the full endpoint URL, API key included.
+ * Credential-bearing components of an RPC URL: userinfo username and
+ * password, the last non-empty path segment (where provider keys ride,
+ * e.g. `/v2/<key>`), any other key-length path segment, query values, and
+ * the fragment. Components shorter than 4 characters are skipped so
+ * scrubbing them cannot mangle ordinary words in an error message; real
+ * provider keys are far longer. Both the raw (percent-encoded) and the
+ * decoded form are returned, since an error may echo either.
+ */
+const MIN_CREDENTIAL_COMPONENT = 4;
+
+function credentialComponents(url: string): string[] {
+  const components = new Set<string>();
+  const add = (value: string | null | undefined) => {
+    if (!value) return;
+    let decoded = value;
+    try {
+      decoded = decodeURIComponent(value);
+    } catch {
+      // Keep the raw form only.
+    }
+    for (const candidate of [value, decoded]) {
+      if (candidate.length >= MIN_CREDENTIAL_COMPONENT) {
+        components.add(candidate);
+      }
+    }
+  };
+
+  try {
+    const parsed = new URL(url);
+    add(parsed.username);
+    add(parsed.password);
+    const segments = parsed.pathname.split("/").filter((s) => s.length > 0);
+    segments.forEach((segment, i) => {
+      // Last segment always; earlier segments only when key-length, so
+      // generic prefixes like "v2" or "solana" are not scrubbed.
+      if (i === segments.length - 1 || segment.length >= 16) add(segment);
+    });
+    for (const [, value] of parsed.searchParams) add(value);
+    if (parsed.hash.length > 1) add(parsed.hash.slice(1));
+  } catch {
+    // Unparseable value: scrub every delimiter-separated segment except a
+    // leading host-like segment or scheme word. A bare token is its own
+    // component, so it is scrubbed wherever it appears.
+    const segments = url.split(/[/?#&=:@]+/).filter((s) => s.length > 0);
+    segments.forEach((segment, i) => {
+      const isScheme = /^[a-z][a-z0-9+.-]*$/i.test(segment) && url.includes("://");
+      const isHost =
+        i === 0 && /^(localhost|[a-z0-9-]+(\.[a-z0-9-]+)+)$/i.test(segment);
+      if (!isScheme && !isHost) add(segment);
+    });
+  }
+  // Longest first, so a component that contains another is replaced whole.
+  return [...components].sort((a, b) => b.length - a.length);
+}
+
+/**
+ * Replace every occurrence of `url` inside `text` with the redacted form,
+ * and scrub its credential components as bare substrings too: an RPC or
+ * fetch error may echo just the API key or userinfo ("invalid api key
+ * <key>") without the rest of the URL.
  */
 export function redactRpcUrlInText(text: string, url: string): string {
   let result = text.split(url).join(redactRpcUrl(url));
@@ -155,8 +224,10 @@ export function redactRpcUrlInText(text: string, url: string): string {
     }
     if (parsed.search.length > 1) result = result.split(parsed.search).join("");
   } catch {
-    // url itself was unparseable; the exact-match replacement above is
-    // the best available and already strips its path and query.
+    // url itself was unparseable; the component scrub below still applies.
+  }
+  for (const component of credentialComponents(url)) {
+    result = result.split(component).join("<redacted>");
   }
   return result;
 }

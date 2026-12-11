@@ -27,7 +27,9 @@ public mainnet RPC endpoint.
     accounts are omitted)
   - per-account token balance changes (mint, owner, raw amounts, and exact
     UI amounts as decimal strings — never floats, so 1 raw unit at 9
-    decimals prints as `0.000000001`; zero changes are omitted)
+    decimals prints as `0.000000001`; zero changes are omitted, and a token
+    account closed and reinitialized for a different mint within the same
+    transaction is reported as two entries, one per mint)
   - program logs, neatly truncated in the middle when long (never truncated
     in `--json` output)
   - supports legacy, v0, and v1 transactions
@@ -35,13 +37,18 @@ public mainnet RPC endpoint.
   lamports and SOL, executable flag, data length, and rent epoch
   (the u64::MAX rent-exempt sentinel is reported exactly).
 - **`--json`** output for scripting, **`--rpc <url>`** to target any cluster
-  or provider, and friendly validation errors with non-zero exit codes for
+  or provider (including endpoints with userinfo,
+  `https://user:pass@host`, which is sent as an `Authorization: Basic`
+  header), and friendly validation errors with non-zero exit codes for
   malformed signatures/addresses. Options may appear before or after the
   command, and `--rpc=<url>` is accepted too.
 - **30-second timeout** on each RPC request, so a hung endpoint cannot hang
-  the CLI. Error messages never echo the full RPC URL — only its scheme and
-  host — so provider API keys (whether they ride in the query string, the
-  path, or the userinfo) cannot leak into terminal output or logs.
+  the CLI. Error messages redact the RPC URL to its scheme and host, and
+  credential components (userinfo, the last path segment, query values)
+  are scrubbed as substrings from embedded error text too, so a provider
+  API key echoed bare by an RPC error is redacted as well. Redaction
+  covers components of at least 4 characters; it is a safety net for
+  terminal output and logs, not a substitute for keeping keys secret.
 
 ## Prerequisites
 
@@ -83,9 +90,9 @@ After `npm link` (or a global install), the same commands are available as
 
 | Option          | Description                                                     |
 | --------------- | --------------------------------------------------------------- |
-| `--rpc <url>`   | JSON-RPC endpoint (default: `https://api.mainnet-beta.solana.com`) |
+| `--rpc <url>`   | JSON-RPC endpoint (default: `https://api.mainnet-beta.solana.com`); userinfo is sent as an `Authorization: Basic` header |
 | `--rpc=<url>`   | Same, in `--option=value` form                                  |
-| `--json`        | Print machine-readable JSON instead of text (program logs are not truncated; errors are a `{"error": "..."}` object on stderr) |
+| `--json`        | Print machine-readable JSON instead of text (program logs are not truncated; errors are a `{"error": "..."}` object on stderr — except a not-found account, see below; `--help` always prints plain text) |
 | `-h, --help`    | Show help                                                       |
 
 Options may appear before or after the command (e.g.
@@ -93,7 +100,11 @@ Options may appear before or after the command (e.g.
 
 Exit codes: `0` when the inspection succeeded — including a transaction
 whose own status is `failed` or `unknown` — and `1` for usage errors, a
-transaction/account that was not found, or an RPC failure.
+transaction/account that was not found, or an RPC failure. One exception
+to the `--json` error shape: a not-found **account** prints its summary
+(`"exists": false`) to stdout — as JSON with `--json` — and still exits
+`1`, rather than printing an `{"error": ...}` object to stderr. (A
+not-found transaction does use the stderr error object.)
 
 ## Example: transaction
 
@@ -212,8 +223,12 @@ npm test
 
 This builds the project and runs the unit tests (`node:test`, no extra test
 framework) covering lamport/SOL formatting, base58 validation, log
-truncation, known-program lookup, RPC-URL redaction, `meta: null` handling,
-exact token UI amounts, the RPC timeout, and CLI argument parsing.
+truncation, known-program lookup, RPC-URL redaction (including bare
+credential components echoed by RPC errors), `meta: null` handling, exact
+token UI amounts, mint changes, malformed RPC payloads, userinfo/Basic-auth
+endpoints, not-found behavior, the RPC timeout, and CLI argument parsing.
+Several tests run against a local stub JSON-RPC server; no network or API
+key is needed.
 
 ## Project structure
 

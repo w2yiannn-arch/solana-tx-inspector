@@ -108,12 +108,53 @@ export async function fetchWithTimeout(
   }
 }
 
+/**
+ * The RPC answered, but its payload could not be interpreted (e.g. a
+ * token amount that is not an integer string). Kept distinct from a
+ * request failure so the CLI does not label a successful RPC call as
+ * "RPC request failed".
+ */
+export class MalformedRpcResponseError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "MalformedRpcResponseError";
+  }
+}
+
 export function createConnection(rpcUrl: string): Connection {
-  return new Connection(rpcUrl, {
+  let endpoint = rpcUrl;
+  let httpHeaders: Record<string, string> | undefined;
+  try {
+    const parsed = new URL(rpcUrl);
+    if (parsed.username || parsed.password) {
+      // Node's fetch refuses URLs that embed credentials, so move the
+      // userinfo into an Authorization: Basic header (the standard
+      // equivalent) and hand web3.js the credential-free endpoint.
+      const decode = (value: string) => {
+        try {
+          return decodeURIComponent(value);
+        } catch {
+          return value;
+        }
+      };
+      const credentials = `${decode(parsed.username)}:${decode(parsed.password)}`;
+      httpHeaders = {
+        Authorization: `Basic ${Buffer.from(credentials, "utf8").toString("base64")}`,
+      };
+      parsed.username = "";
+      parsed.password = "";
+      endpoint = parsed.toString();
+    }
+  } catch {
+    // Unparseable endpoint: leave it for Connection / CLI validation to
+    // report (the CLI redacts it before printing).
+  }
+  return new Connection(endpoint, {
     commitment: "confirmed",
     // web3.js types `fetch` after node-fetch; the runtime global fetch
     // accepts the same (url, init) JSON-RPC POSTs web3.js issues.
     fetch: fetchWithTimeout as unknown as FetchFn,
+    ...(httpHeaders ? { httpHeaders } : {}),
   });
 }
 
@@ -144,8 +185,11 @@ function solChanges(tx: ParsedTransactionWithMeta): SolBalanceChange[] {
   const post = tx.meta?.postBalances ?? [];
   const changes: SolBalanceChange[] = [];
   for (let i = 0; i < keys.length; i++) {
-    const preLamports = pre[i] ?? 0;
-    const postLamports = post[i] ?? 0;
+    // A balances array shorter than accountKeys is malformed RPC data;
+    // skip the account instead of fabricating a zero balance for it.
+    if (pre[i] === undefined || post[i] === undefined) continue;
+    const preLamports = pre[i];
+    const postLamports = post[i];
     const delta = postLamports - preLamports;
     if (delta === 0) continue;
     changes.push({
@@ -159,6 +203,17 @@ function solChanges(tx: ParsedTransactionWithMeta): SolBalanceChange[] {
     });
   }
   return changes;
+}
+
+/** Parse a raw token amount, or fail as a malformed RPC response. */
+function parseRawAmount(amount: string): bigint {
+  if (!/^\d+$/.test(amount)) {
+    const shown = amount.length > 64 ? `${amount.slice(0, 64)}…` : amount;
+    throw new MalformedRpcResponseError(
+      `token amount "${shown}" is not a non-negative integer string`,
+    );
+  }
+  return BigInt(amount);
 }
 
 function tokenChanges(tx: ParsedTransactionWithMeta): TokenBalanceChange[] {
@@ -177,21 +232,51 @@ function tokenChanges(tx: ParsedTransactionWithMeta): TokenBalanceChange[] {
   )) {
     const ref = post ?? pre;
     if (!ref) continue;
+    const account = keys[index]?.pubkey.toBase58() ?? `account #${index}`;
+    const entry = (
+      side: TokenBalance,
+      amounts: { preAmount: string | null; postAmount: string | null },
+    ): TokenBalanceChange => ({
+      account,
+      mint: side.mint,
+      owner: side.owner ?? null,
+      preAmount: amounts.preAmount,
+      postAmount: amounts.postAmount,
+      preUiAmount:
+        amounts.preAmount === null
+          ? null
+          : (pre?.uiTokenAmount.uiAmountString ?? null),
+      postUiAmount:
+        amounts.postAmount === null
+          ? null
+          : (post?.uiTokenAmount.uiAmountString ?? null),
+      decimals: side.uiTokenAmount.decimals,
+    });
+
+    if (pre && post && pre.mint !== post.mint) {
+      // The token account was closed and reinitialized for a different
+      // mint within the same transaction. Report the old mint draining
+      // and the new mint appearing as two entries — merging them would
+      // lose the change entirely when the raw amounts happen to match,
+      // or mislabel the mint/decimals when they do not. Both entries
+      // are kept even at zero: the mint itself changed.
+      parseRawAmount(pre.uiTokenAmount.amount);
+      parseRawAmount(post.uiTokenAmount.amount);
+      changes.push(
+        entry(pre, { preAmount: pre.uiTokenAmount.amount, postAmount: null }),
+        entry(post, { preAmount: null, postAmount: post.uiTokenAmount.amount }),
+      );
+      continue;
+    }
+
     const preAmount = pre?.uiTokenAmount.amount ?? null;
     const postAmount = post?.uiTokenAmount.amount ?? null;
     // Skip zero changes, as with SOL: equal amounts, and an account that
     // appears/disappears holding exactly zero (missing side counts as 0).
-    if (BigInt(preAmount ?? "0") === BigInt(postAmount ?? "0")) continue;
-    changes.push({
-      account: keys[index]?.pubkey.toBase58() ?? `account #${index}`,
-      mint: ref.mint,
-      owner: ref.owner ?? null,
-      preAmount,
-      postAmount,
-      preUiAmount: pre?.uiTokenAmount.uiAmountString ?? null,
-      postUiAmount: post?.uiTokenAmount.uiAmountString ?? null,
-      decimals: ref.uiTokenAmount.decimals,
-    });
+    if (parseRawAmount(preAmount ?? "0") === parseRawAmount(postAmount ?? "0")) {
+      continue;
+    }
+    changes.push(entry(ref, { preAmount, postAmount }));
   }
   return changes;
 }
@@ -220,25 +305,73 @@ export function summarizeTransaction(
   };
 }
 
+/**
+ * Run an RPC call, re-labeling web3.js response-validation failures
+ * (superstruct `StructError`) as malformed responses: the RPC answered,
+ * its payload just did not match the expected shape.
+ */
+async function rpcCall<T>(call: () => Promise<T>): Promise<T> {
+  try {
+    return await call();
+  } catch (error) {
+    if (error instanceof Error && error.name === "StructError") {
+      throw new MalformedRpcResponseError(error.message);
+    }
+    throw error;
+  }
+}
+
 export async function fetchTransactionSummary(
   connection: Connection,
   signature: string,
 ): Promise<TxSummary | null> {
-  const tx = await connection.getParsedTransaction(signature, {
-    // Version 1 transactions are live on mainnet; older clients that only
-    // request version 0 get an RPC error for them.
-    maxSupportedTransactionVersion: 1,
-    commitment: "confirmed",
-  });
+  const tx = await rpcCall(() =>
+    connection.getParsedTransaction(signature, {
+      // Version 1 transactions are live on mainnet; older clients that only
+      // request version 0 get an RPC error for them.
+      maxSupportedTransactionVersion: 1,
+      commitment: "confirmed",
+    }),
+  );
   if (!tx) return null;
   return summarizeTransaction(signature, tx);
+}
+
+const U64_MAX = "18446744073709551615";
+
+/**
+ * Normalize a rentEpoch for display. Rent-exempt accounts report
+ * u64::MAX; as a JSON number that parses to exactly 2^64 (the nearest
+ * double), and any true value within 1024 of 2^64 rounds to the same
+ * double, so that range is reported as the exact sentinel string. Other
+ * values beyond Number.MAX_SAFE_INTEGER are reported as decimal strings
+ * of the number received — never dressed up as the sentinel.
+ */
+export function formatRentEpoch(
+  rentEpoch: number | bigint | null | undefined,
+): number | string | null {
+  if (rentEpoch === null || rentEpoch === undefined) return null;
+  if (typeof rentEpoch === "bigint") {
+    if (rentEpoch === 2n ** 64n - 1n) return U64_MAX;
+    return rentEpoch > BigInt(Number.MAX_SAFE_INTEGER)
+      ? rentEpoch.toString()
+      : Number(rentEpoch);
+  }
+  if (!Number.isFinite(rentEpoch)) return null;
+  if (rentEpoch >= 2 ** 64 - 1024) return U64_MAX;
+  if (rentEpoch > Number.MAX_SAFE_INTEGER) {
+    return String(Math.trunc(rentEpoch));
+  }
+  return rentEpoch;
 }
 
 export async function fetchAccountSummary(
   connection: Connection,
   address: string,
 ): Promise<AccountSummary> {
-  const info = await connection.getAccountInfo(new PublicKey(address), "confirmed");
+  const info = await rpcCall(() =>
+    connection.getAccountInfo(new PublicKey(address), "confirmed"),
+  );
   if (!info) {
     return {
       address,
@@ -262,14 +395,6 @@ export async function fetchAccountSummary(
     sol: lamportsToSol(info.lamports),
     executable: info.executable,
     dataLength: info.data.length,
-    // Rent-exempt accounts report rentEpoch = u64::MAX, which exceeds
-    // Number.MAX_SAFE_INTEGER; surface the exact sentinel instead of the
-    // imprecise float web3.js hands back.
-    rentEpoch:
-      info.rentEpoch === undefined || info.rentEpoch === null
-        ? null
-        : info.rentEpoch > Number.MAX_SAFE_INTEGER
-          ? "18446744073709551615"
-          : info.rentEpoch,
+    rentEpoch: formatRentEpoch(info.rentEpoch),
   };
 }
